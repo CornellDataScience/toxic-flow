@@ -44,13 +44,13 @@ import pandas as pd
 from toxicflow.conventions import HORIZONS_NS
 from toxicflow.kraken.book import PairInfo
 
-from .book import BID, EVENT_CODES, Best, Book, PriceLike, side_code
+from .book import BID, EVENT_CODES, SNAPSHOT, Best, Book, PriceLike, side_code
 from .units import HorizonLike, TimeLike, TimesLike, decimal_to_ticks, horizon_ns, ticks_to_float, to_ns, to_ns_array
 
 log = logging.getLogger(__name__)
 
 CLOCKS = ("exchange", "recv")
-CACHE_VERSION = 1
+CACHE_VERSION = 2  # 2: snapshot messages inside an interval reset the book
 
 
 class InvalidTimeError(LookupError):
@@ -120,7 +120,9 @@ class BookQuery:
             Optional msg_id: events of one exchange message (depth truncation
             happens per message; falls back to per timestamp).
             Each valid interval must begin with the book's snapshot (or an
-            empty book): replay starts from nothing at `start`.
+            empty book): replay starts from nothing at `start`. A later
+            snapshot message inside an interval (a continuous resync)
+            replaces the book.
         trades: ts_<clock> (or ts), price, qty, side (aggressor). Kept as-is
             for trades_between().
         valid_intervals: start_<clock>/end_<clock> (or start/end), inclusive
@@ -161,6 +163,9 @@ class BookQuery:
         group_key = ev["msg_id"].to_numpy() if "msg_id" in ev.columns else self._ts
         # truncate the book after event i if the next event is another message
         self._msg_end = np.r_[group_key[1:] != group_key[:-1], True] if len(ev) else np.zeros(0, bool)
+        # a snapshot message replaces the book: also inside a valid interval (a continuous resync, D4)
+        msg_start = np.r_[True, self._msg_end[:-1]] if len(ev) else np.zeros(0, bool)
+        self._reset = msg_start & (self._kind == SNAPSHOT)
 
         if valid_intervals is None:
             starts = self._ts[:1].copy()
@@ -224,9 +229,9 @@ class BookQuery:
 
     def _build(self) -> None:
         """One replay of every interval: top-of-book after each timestamp, plus checkpoints."""
-        ts, kind, side, price, qty, oid, msg_end = (
+        ts, kind, side, price, qty, oid, msg_end, reset = (
             self._ts.tolist(), self._kind.tolist(), self._side.tolist(),
-            self._price.tolist(), self._qty.tolist(), self._oid, self._msg_end.tolist())
+            self._price.tolist(), self._qty.tolist(), self._oid, self._msg_end.tolist(), self._reset.tolist())
         rows: list[tuple[int, int, int, int, int, int]] = []
         self._ckpts: list[list[_Checkpoint]] = []
         every = self.checkpoint_every
@@ -235,6 +240,8 @@ class BookQuery:
             ckpts: list[_Checkpoint] = []
             since = 0
             for i in range(lo, hi):
+                if reset[i]:
+                    book.clear()
                 book.apply(kind[i], side[i], oid[i], price[i], qty[i])
                 if msg_end[i] or i == hi - 1:
                     book.truncate()
@@ -396,10 +403,12 @@ class BookQuery:
         stop = min(hi, int(np.searchsorted(self._ts, t_ns, "right")))
         if stop <= i:
             return i
-        kind, side, price, qty, msg_end = (a[i:stop].tolist() for a in
-                                           (self._kind, self._side, self._price, self._qty, self._msg_end))
+        kind, side, price, qty, msg_end, reset = (a[i:stop].tolist() for a in (
+            self._kind, self._side, self._price, self._qty, self._msg_end, self._reset))
         oid = self._oid
         for n in range(stop - i):
+            if reset[n]:
+                book.clear()
             book.apply(kind[n], side[n], oid[i + n], price[n], qty[n])
             if msg_end[n] or i + n == hi - 1:
                 book.truncate()

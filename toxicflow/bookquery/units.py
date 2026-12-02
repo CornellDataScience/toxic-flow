@@ -7,34 +7,23 @@ of ticks (price * 10**price_precision) and a quantity is a count of lots
 explicit helpers here, so rounding can't creep in silently.
 """
 
-import calendar
 from collections.abc import Iterable
 from datetime import datetime
 from decimal import Decimal
-from functools import lru_cache
 
 import numpy as np
 import pandas as pd
+
+from toxicflow.conventions import parse_ts_ns
 
 TimeLike = int | np.integer | str | datetime | pd.Timestamp | np.datetime64
 TimesLike = TimeLike | Iterable[TimeLike] | np.ndarray | pd.Series | pd.DatetimeIndex
 HorizonLike = int | str | pd.Timedelta
 
 
-@lru_cache(maxsize=4096)
-def _epoch_seconds(prefix: str) -> int:
-    return calendar.timegm(datetime.fromisoformat(prefix).timetuple())
-
-
 def parse_iso_ns(s: str) -> int:
-    """Kraken timestamp ("2026-10-16T21:07:35.159647442Z") -> ns since epoch.
-
-    Faster than pd.Timestamp for one string at a time and keeps all nine
-    fractional digits (datetime only keeps six).
-    """
-    secs = _epoch_seconds(s[:19])
-    frac = s[20:].rstrip("Z") if len(s) > 19 and s[19] == "." else ""
-    return secs * 1_000_000_000 + int(frac.ljust(9, "0")[:9] or 0)
+    """Kraken timestamp ("2026-10-16T21:07:35.159647442Z") -> ns since epoch (conventions.parse_ts_ns)."""
+    return parse_ts_ns(s)
 
 
 def to_ns(t: TimeLike) -> int:

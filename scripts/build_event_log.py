@@ -8,7 +8,9 @@ Outputs (default under data/derived/):
                         book state around it and a label: new / reentry / refill /
                         fill / partial_fill / cancel / amend / unknown / snapshot
   trades.csv.gz         one row per trade, with the L3 event_ids it was matched to
-  l3_valid_intervals.csv  same table as scripts/valid_intervals.py
+
+Validity (which rows are valid=1, and trade-feed health) is read from the table of
+scripts/valid_intervals.py (data/derived/validity/), built first if it is missing or stale.
 
 Trades come from the public recordings for the same hours (plus one hour on each
 side), unless --public is given. Without trades, reductions at the touch are
@@ -29,12 +31,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # import toxicflow without pip install -e
 
-from toxicflow.conventions import GAP_S
+import valid_intervals
+from toxicflow.conventions import GAP_NS, SYMBOLS
+from toxicflow.execsim.reader import RecordingReader
 from toxicflow.kraken.config import DATA_DIR
 from toxicflow.kraken.eventlog import EVENT_COLUMNS, TRADE_COLUMNS, EventLogBuilder, TradeIndex
-from toxicflow.kraken.recorder import read_recording
 from toxicflow.provenance import write_provenance
-from valid_intervals import write_csv as write_intervals_csv
 
 HOUR = re.compile(r"_(\d{4}-\d{2}-\d{2}T\d{2})\.jsonl\.gz$")
 
@@ -82,15 +84,16 @@ def summary(counts: dict, fills_behind: Counter, builder: EventLogBuilder, trade
             unmatched_n = sum(1 for r in tr if float(r[9]) < float(r[7]))
             print(f"  trades during valid L3 time: {len(tr):,}; volume matched to L3 {100 * matched / vol:.2f}%; "
                   f"{unmatched_n:,} trades not fully matched (hidden/iceberg size, timing, or outside the window)")
-    print(f"\ntrade feed: {len(trades.trades):,} trades, {trades.recv_holes} receive gap(s), "
-          f"{trades.id_jumps} trade_id jump(s)")
+    diag = trades.feed.coverage.get("feeds", {}).get("trades", {}).get("diag", {})
+    print(f"\ntrade feed: {len(trades.trades):,} trades; validity diagnostics {diag}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("files", nargs="*", type=Path, help="L3 .jsonl.gz files (default: all under data/raw/l3/)")
     parser.add_argument("--public", nargs="*", type=Path, help="public .jsonl.gz files with trades (default: matching hours)")
-    parser.add_argument("--gap", type=float, default=GAP_S, help="silence longer than this (s) breaks validity (default: conventions.GAP_S)")
+    parser.add_argument("--validity", type=Path, default=valid_intervals.DEFAULT_OUT,
+                        help="validity stage directory (built there if missing or stale)")
     parser.add_argument("--match-window-ms", type=float, default=100, help="max |trade ts - L3 event ts| (default 100)")
     parser.add_argument("--reentry-age-ms", type=float, default=100,
                         help="an add whose own timestamp is this much older than its message is a reentry (default 100)")
@@ -107,7 +110,8 @@ def main() -> None:
     print(f"loading trades from {len(public)} public file(s)", file=sys.stderr, flush=True)
     if not public:
         print("WARNING: no public files; touch reductions will be labeled unknown", file=sys.stderr)
-    trades = TradeIndex.from_files(public, gap_s=args.gap)
+    validity = valid_intervals.run(files, public, args.validity, SYMBOLS)
+    trades = TradeIndex.from_files(public, feed=validity)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     events_path = args.out_dir / "l3_events.csv.gz"
@@ -124,12 +128,10 @@ def main() -> None:
             if row[-1] and row[19] in ("fill", "partial_fill") and row[14] not in ("", "0"):
                 fills_behind[row[2]] += 1
 
-        builder = EventLogBuilder(trades, emit, args.gap, args.match_window_ms, args.reentry_age_ms,
+        builder = EventLogBuilder(trades, emit, validity, args.match_window_ms, args.reentry_age_ms,
                                   args.refill_window_s)
-        for i, path in enumerate(files, 1):
-            print(f"[{i}/{len(files)}] {path.name}", file=sys.stderr, flush=True)
-            for rec in read_recording(path):
-                builder.feed(*rec)
+        for rec in RecordingReader(files=files, stream="l3", gap_ns=GAP_NS):
+            builder.feed(rec)
         builder.finish()
 
     trades_path = args.out_dir / "trades.csv.gz"
@@ -138,12 +140,10 @@ def main() -> None:
         w = csv.writer(fh)
         w.writerow(TRADE_COLUMNS)
         w.writerows(trade_rows)
-    intervals_path = args.out_dir / "l3_valid_intervals.csv"
-    write_intervals_csv(intervals_path, sorted(builder.tracker.intervals, key=lambda iv: (iv.symbol, iv.start_ns)))
-
-    write_provenance(args.out_dir, {k: str(v) for k, v in vars(args).items()}, [*files, *public], stage="event_log_csv")
+    write_provenance(args.out_dir, {k: str(v) for k, v in vars(args).items()}, [*files, *public, args.validity],
+                     stage="event_log_csv")
     summary(counts, fills_behind, builder, trades, trade_rows)
-    print(f"\nwritten: {events_path} ({builder.event_id:,} rows), {trades_path} ({len(trade_rows):,} rows), {intervals_path}")
+    print(f"\nwritten: {events_path} ({builder.event_id:,} rows), {trades_path} ({len(trade_rows):,} rows)")
 
 
 if __name__ == "__main__":

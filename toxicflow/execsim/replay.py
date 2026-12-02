@@ -1,21 +1,27 @@
 """HistoricalReplayEngine: drives recorded L3 items, placements and queue trackers in stream order (§7).
 
+Validity is not decided here: the engine reads the table built by
+toxicflow.validity (DECISIONS.md D2). An item is trusted iff its message
+position lies inside a valid L3 interval of its symbol.
+
 Per item of a simulated symbol:
 
     1. parse the item timestamp; guard it to be non-decreasing (R2, R3)
-    2. a snapshot after a synced one is a RESNAPSHOT discontinuity, raised
-       before any action fires: events may be missing before it
+    2. look the item up in the validity table. Leaving an interval (the item is
+       untrusted, or starts the next interval) is a discontinuity: actions due
+       up to the interval's end fire first, then every live order is censored
+       and pending insertions are dropped, before anything later fires. A
+       continuous resync (D4) is inside one interval and censors nothing.
     3. fire every action due at or before the item's time: expiries, then
        decisions, then insertions (R4 to R6, strict-before)
     4. SimL3Book.apply(), the only writer of the historical book
-    5. trust the item's events only if its checksum passed (R8); route them
-       to every live order's QueueTracker and log the ReachEvents
+    5. route a trusted update's events to every live order's QueueTracker and
+       log the ReachEvents (R8: untrusted items move no queue)
     6. post-item: end orders whose level left the depth, track level rank
 
-Discontinuities (meta line, receive gap, truncated file, checksum failure,
-resnapshot) censor every live order and drop pending insertions. ReachEvents
-are logged as they are, with no evidence and no settlement; `on_reach` is the
-hook FillSimulator will use.
+The censor reason follows the interval's end_reason (see END_REASONS).
+ReachEvents are logged as they are, with no evidence and no settlement;
+`on_reach` is the hook FillSimulator uses.
 """
 
 import heapq
@@ -26,18 +32,33 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 
+from toxicflow import validity as V
 from toxicflow.kraken.book import CHECKSUM_LEVELS, PairInfo
 
 from .config import SimConfig
 from .models import BookView, EndReason, PlacementRequest, ReachEvent, Side, Skip, SkipReason
 from .orders import SimulatedOrder
-from .reader import KIND_GAP, KIND_META, KIND_TRUNCATED, RecordingReader, StreamRecord, book_items
+from .reader import KIND_META, RecordingReader, StreamRecord, book_items
 from .results import QualityEvent, ReachRecord, ReplayResult, SkipRecord
 from .sim_book import BookEvent, SimL3Book
 from .strategies import OrderPlacementStrategy
 from .timeutil import default_tick, parse_rfc3339_ns
 
 EXPIRE, DECIDE, INSERT = 0, 1, 2  # also the priority among actions due at the same time
+
+# validity end_reason -> (quality log kind, censor reason) of the discontinuity it causes
+END_REASONS = {
+    V.CHECKSUM_FAIL: "DESYNC",
+    V.RESYNC_BREAK: "RESNAPSHOT",
+    V.GAP: "RECV_GAP",
+    V.FILE_BOUNDARY: "SESSION_RESTART",
+    V.SESSION_CHANGE: "SESSION_RESTART",
+    V.TRUNCATED: "TRUNCATED",
+    V.RECONNECT: "RECONNECT",
+    V.TS_BACKWARDS: "TS_BACKWARDS",
+    V.BAD_TIMESTAMP: "BAD_TIMESTAMP",
+    V.END_OF_DATA: "END_OF_DATA",
+}
 
 OnReach = Callable[[SimulatedOrder, ReachEvent, BookEvent], None]
 
@@ -56,16 +77,15 @@ class SymbolState:
     actions: list = field(default_factory=list)  # heap of (due, kind, n, Action)
     live: dict[str, SimulatedOrder] = field(default_factory=dict)
     book: SimL3Book | None = None
-    synced: bool = False
-    needs_validation: bool = False  # after RECV_GAP: wait for one checksum-valid item
+    synced: bool = False  # inside a valid interval (validity table)
+    interval: int | None = None  # index of the valid L3 interval the last item was in
     has_synced_before: bool = False
-    synced_since_ts: int | None = None  # start of the current synced segment (warmup)
+    synced_since_ts: int | None = None  # start of the current valid interval (warmup)
     last_ts_eff: int = 0
     last_good_ts: int | None = None  # time of the last item whose checksum passed
     last_discontinuity_ts: int | None = None
     view_cache: BookView | None = None  # the view built for the last decision time in this release
     incident: int = 0  # number of the latest data incident (see QualityEvent)
-    incident_open: bool = False  # True from a discontinuity until the book is synced again
     counters: Counter = field(default_factory=Counter)
 
 
@@ -76,13 +96,17 @@ class HistoricalReplayEngine:
         strategies: Sequence[OrderPlacementStrategy],
         schedule: Iterable[PlacementRequest],
         on_reach: OnReach | None = None,
+        validity: "V.Validity | None" = None,
     ):
+        """`validity`: the table from toxicflow.validity for the recordings being replayed. When None,
+        run()/replay() build it from the same L3 records first (one extra pass)."""
         names = [s.name for s in strategies]
         if not names or len(set(names)) != len(names):
             raise ValueError(f"need at least one strategy and unique names, got {names}")
         self.cfg = cfg
         self.strategies = tuple(strategies)
         self.on_reach = on_reach
+        self.validity = validity
         self.state = {sym: SymbolState(sym) for sym in cfg.symbols}
         self.meta: dict | None = None
         self._n = itertools.count()
@@ -105,10 +129,15 @@ class HistoricalReplayEngine:
     # --- driving ------------------------------------------------------------
 
     def run(self, files: Sequence[Path]) -> ReplayResult:
+        if self.validity is None:
+            self.validity = V.Validity.from_files(files, symbols=self.cfg.symbols, gap_ns=self.cfg.gap_ns)
         return self.replay(RecordingReader(files=files, symbols=self.cfg.symbols, gap_ns=self.cfg.gap_ns))
 
     def replay(self, records: Iterable[StreamRecord]) -> ReplayResult:
         """Feed every record, then finish. Same result as process_record() per record plus finish()."""
+        if self.validity is None:
+            records = list(records)
+            self.validity = V.Validity.build(l3_records=records, symbols=self.cfg.symbols)
         for rec in records:
             self.process_record(rec)
         return self.finish()
@@ -118,21 +147,14 @@ class HistoricalReplayEngine:
         if self._finished:
             raise RuntimeError("process_record after finish")
         self._rec = rec
-        if rec.kind == KIND_META:  # new file or writer session: books restart from a snapshot
+        if rec.kind == KIND_META:  # a file rotation: the validity table says whether it broke anything
             self.meta = rec.payload
             for s in self.state.values():
-                self._discontinuity(s, "SESSION_RESTART", {"file": str(rec.file)})
-                s.book = None
+                if s.book is not None and self._pair(s.symbol) != (s.book.pair, s.book.depth):
+                    s.book = None  # precision or depth changed: the next valid interval starts a new book
             return
-        if rec.kind == KIND_GAP:
-            for s in self.state.values():
-                self._discontinuity(s, "RECV_GAP", dict(rec.payload), needs_validation=True)
-            return
-        if rec.kind == KIND_TRUNCATED:  # the rest of the file is unreadable
-            for s in self.state.values():
-                self._discontinuity(s, "TRUNCATED", dict(rec.payload))
-                s.book = None
-            return
+        if self.validity is None:
+            raise RuntimeError("process_record needs the validity table: pass validity= or use run()/replay()")
         for msg_type, item in book_items(rec):
             s = self.state.get(item.get("symbol"))
             if s is not None:  # symbols not simulated are not applied
@@ -144,6 +166,14 @@ class HistoricalReplayEngine:
             self._finished = True
             self._rec = None
             for s in self.state.values():
+                if s.interval is not None:  # the last interval may have ended before the data did
+                    reason = self.validity.end_reason(V.L3, s.symbol, s.interval)
+                    if reason != V.END_OF_DATA:
+                        end_ns = self.validity.bounds(V.L3, s.symbol, s.interval)[1]
+                        self._release_due(s, end_ns)
+                        self._discontinuity(s, END_REASONS.get(reason, "DESYNC"),
+                                            {"end_reason": reason, "end_ns": end_ns})
+                    s.interval = None
                 for o in s.live.values():
                     o.finish(EndReason.CENSORED_END_OF_DATA, self._censor_ts(s, o))
                 s.live.clear()
@@ -169,8 +199,14 @@ class HistoricalReplayEngine:
         c = s.counters
         c["items"] += 1
         ts = self._clock(s, item)
-        if msg_type == "snapshot" and s.has_synced_before:
-            self._discontinuity(s, "RESNAPSHOT")
+        iv = self.validity.item_interval(V.L3, s.symbol, rec.pos)
+        if iv != s.interval:
+            if s.interval is not None:  # the interval we were in has ended
+                end_ns = self.validity.bounds(V.L3, s.symbol, s.interval)[1]
+                self._release_due(s, min(ts, end_ns))  # what was due while the book was trusted still fires
+                reason = self.validity.end_reason(V.L3, s.symbol, s.interval)
+                self._discontinuity(s, END_REASONS.get(reason, "DESYNC"), {"end_reason": reason, "end_ns": end_ns})
+            s.interval = iv
         self._release_due(s, ts)
 
         if s.book is None:
@@ -179,35 +215,23 @@ class HistoricalReplayEngine:
                 c["no_meta"] += 1
                 return
         ok = s.book.apply(msg_type, item, position=rec)  # the only write to the historical book
-
-        if msg_type == "snapshot":
-            c["snapshots"] += 1
-            if ok:
-                c["checksum_ok"] += 1
-                if not s.has_synced_before:
-                    self._log(s, "SNAPSHOT_FIRST")
-                s.synced = s.has_synced_before = True
-                s.needs_validation = s.incident_open = False
-                s.synced_since_ts = s.last_good_ts = ts
-            else:
-                c["checksum_fail"] += 1
-                s.synced = False
-                self._log(s, "SNAPSHOT_CHECKSUM_FAIL")
+        c["snapshots" if msg_type == "snapshot" else "updates"] += 1
+        c["checksum_ok" if ok else "checksum_fail" if ok is False else "skipped_unsynced"] += 1  # diagnostics only
+        if iv is None:
+            c["untrusted_items"] += 1
             return
-        c["updates"] += 1
-        if ok is None:  # before the first snapshot of this book
-            c["skipped_unsynced"] += 1
-            return
-        if ok is False:  # events discarded (R8); censored at the last good item
-            c["checksum_fail"] += 1
-            self._discontinuity(s, "DESYNC")
-            return
-        c["checksum_ok"] += 1
-        if s.needs_validation:
-            s.needs_validation = s.incident_open = False
-            s.synced_since_ts = ts
-        s.synced = True
-        self._route(s, s.book, ts)
+        if ok is not True:  # the table and the book disagree: a bug, never a data condition
+            raise RuntimeError(f"{s.symbol} item at {rec.file.name}:{rec.line_no} is inside valid interval {iv} "
+                               f"but its checksum result is {ok!r}")
+        if not s.synced:  # the first item of a valid interval (its snapshot)
+            if not s.has_synced_before:
+                self._log(s, "SNAPSHOT_FIRST")
+            s.synced = s.has_synced_before = True
+            s.synced_since_ts = self.validity.bounds(V.L3, s.symbol, iv)[0]
+        elif msg_type == "snapshot":
+            c["continuous_resyncs"] += 1  # D4: same book, nothing censored
+        if msg_type == "update":
+            self._route(s, s.book, ts)
         s.last_good_ts = ts
 
     def _clock(self, s: SymbolState, item: dict) -> int:
@@ -296,15 +320,13 @@ class HistoricalReplayEngine:
     def _gate(self, s: SymbolState, req: PlacementRequest) -> SkipReason | None:
         if s.book is None or not s.synced:
             return SkipReason.UNSYNCED
-        if s.needs_validation:
-            return SkipReason.DATA_GAP
         if self.cfg.warmup_ns and req.ts_ns - s.synced_since_ts < self.cfg.warmup_ns:
             return SkipReason.WARMUP
         return None
 
     def _insert(self, s: SymbolState, a: Action) -> None:
         o, book = a.order, s.book
-        if book is None or not s.synced or s.needs_validation:
+        if book is None or not s.synced:
             o.skip(SkipReason.DATA_GAP)
             return
         opposite = book.best_ask() if o.side is Side.BUY else book.best_bid()
@@ -335,15 +357,12 @@ class HistoricalReplayEngine:
 
     # --- discontinuities ---------------------------------------------------------
 
-    def _discontinuity(self, s: SymbolState, reason: str, detail: dict | None = None,
-                       needs_validation: bool = False) -> None:
+    def _discontinuity(self, s: SymbolState, reason: str, detail: dict | None = None) -> None:
         end = EndReason(f"CENSORED_{reason}")
         for o in s.live.values():
             o.finish(end, self._censor_ts(s, o))
         s.live.clear()
-        if reason != "RECV_GAP":  # a gap keeps the book; the next checksum-valid item validates it
-            s.synced = False
-        s.needs_validation |= needs_validation
+        s.synced = False
         s.last_discontinuity_ts = s.last_ts_eff
         kept = []
         for entry in s.actions:  # insertions decided before the hole would see a stale queue
@@ -354,9 +373,7 @@ class HistoricalReplayEngine:
         if len(kept) != len(s.actions):
             heapq.heapify(kept)
             s.actions = kept
-        if not s.incident_open:  # otherwise this record describes the break already open
-            s.incident += 1
-            s.incident_open = True
+        s.incident += 1  # each break is the end of one valid interval: one incident
         self._log(s, reason, detail, incident=s.incident)
 
     @staticmethod
@@ -366,11 +383,15 @@ class HistoricalReplayEngine:
 
     # --- helpers --------------------------------------------------------------------
 
-    def _new_book(self, symbol: str) -> SimL3Book | None:
+    def _pair(self, symbol: str) -> tuple[PairInfo, int] | None:
         if self.meta is None or symbol not in self.meta.get("pairs", {}):
             return None
         p = self.meta["pairs"][symbol]
-        return SimL3Book(PairInfo(symbol, p["price_precision"], p["qty_precision"]), self.meta["depth"])
+        return PairInfo(symbol, p["price_precision"], p["qty_precision"]), self.meta["depth"]
+
+    def _new_book(self, symbol: str) -> SimL3Book | None:
+        pair = self._pair(symbol)
+        return None if pair is None else SimL3Book(*pair)
 
     def _tick(self, s: SymbolState) -> Decimal:
         return self.cfg.tick_size.get(s.symbol) or default_tick(s.book.pair.price_precision)

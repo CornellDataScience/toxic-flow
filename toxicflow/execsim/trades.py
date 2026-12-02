@@ -40,7 +40,9 @@ from toxicflow.kraken.book import PairInfo
 from .config import SimConfig
 from .execution import l3_evidence
 from .models import Evidence, EvidencePart, Mechanism, Side
-from .reader import KIND_GAP, KIND_META, KIND_MSG, KIND_TRUNCATED, RecordingReader, StreamRecord, book_items
+from toxicflow.validity import L3, TRADES, TradeFeedTracker, Validity
+
+from .reader import KIND_META, KIND_TRUNCATED, RecordingReader, StreamRecord, book_items
 from .sim_book import BookEvent, SimL3Book
 from .timeutil import parse_rfc3339_ns
 
@@ -94,14 +96,14 @@ class Trade:
 class TradeIndex:
     """All trades for the simulated symbols, sorted per symbol, plus where the feed is healthy.
 
-    A symbol is healthy at time t when t lies inside a stretch of the public stream with no
-    session restart, receive gap or truncation, and no trade_id gap, unusable print or
-    conflicting duplicate falls near t.
+    Feed health is the `trades` feed of toxicflow.validity (no other rule here): a symbol is healthy
+    over a window when the window lies inside one valid trade-feed interval, i.e. a stretch of the
+    public stream with no gap, reconnect or truncation, and no trade_id jump, unusable print or
+    conflicting duplicate.
     """
 
     trades: dict[str, list[Trade]]
-    segments: list[tuple[int, int]]  # exchange-time spans of the public stream between breaks
-    unhealthy: dict[str, list[tuple[int, int]]]  # per symbol, closed intervals
+    feed: Validity  # holds the trades-feed intervals
     diag: Counter
     tolerance: MatchTolerance = DEFAULT_TOLERANCE
 
@@ -114,123 +116,22 @@ class TradeIndex:
     @classmethod
     def from_records(cls, records: Iterable[StreamRecord], symbols: Iterable[str],
                      tolerance: MatchTolerance = DEFAULT_TOLERANCE) -> "TradeIndex":
-        symbols = frozenset(symbols)
-        diag: Counter = Counter()
-        by_id: dict[tuple[str, int], Trade] = {}
+        tracker = TradeFeedTracker(symbols)
         trades: dict[str, list[Trade]] = defaultdict(list)
-        bad: dict[str, list[int]] = defaultdict(list)  # times of prints that make the feed unhealthy
-        segments: list[tuple[int, int]] = []
-        seg: list[int] = []
-
-        def close():
-            if seg:
-                segments.append((min(seg), max(seg)))
-                seg.clear()
-
         for rec in records:
-            if rec.kind in (KIND_META, KIND_GAP, KIND_TRUNCATED):
-                close()
-                continue
-            if rec.kind != KIND_MSG:
-                continue
-            msg = rec.payload
-            channel = msg.get("channel")
-            if channel not in ("trade", "book") or not isinstance(msg.get("data"), list):
-                continue
-            for i, item in enumerate(msg["data"]):
-                try:
-                    ts = parse_rfc3339_ns(item.get("timestamp"))
-                except ValueError:
-                    diag["bad_timestamp"] += 1
-                    continue
-                seg.append(ts)
-                if channel != "trade" or item.get("symbol") not in symbols:
-                    continue
-                t = _parse_trade(item, ts, (rec.seq, i), diag)
-                if t is None:
-                    bad[item["symbol"]].append(ts)
-                    continue
-                if t.taker_side is None:
-                    bad[t.symbol].append(ts)  # it executed against one side or the other: unknowable
-                if t.trade_id is not None:
-                    key = (t.symbol, t.trade_id)
-                    seen = by_id.get(key)
-                    if seen is not None:
-                        same = (seen.taker_side, seen.price, seen.qty, seen.ts_ns) == (
-                            t.taker_side, t.price, t.qty, t.ts_ns)
-                        diag["duplicate_trade_id" if same else "conflicting_trade_id"] += 1
-                        if not same:
-                            bad[t.symbol] += [seen.ts_ns, t.ts_ns]
-                        continue
-                    by_id[key] = t
-                else:
-                    diag["missing_trade_id"] += 1
-                trades[t.symbol].append(t)
-                diag["trades"] += 1
-        close()
-
-        unhealthy: dict[str, list[tuple[int, int]]] = defaultdict(list)
-        for sym, ts_list in trades.items():
+            for p in tracker.feed_record(rec):
+                side = {"buy": Side.BUY, "sell": Side.SELL}.get(p.taker_side)
+                trades[p.symbol].append(Trade(p.symbol, side, p.price, p.qty, p.trade_id, p.ts_ns, p.ord_type,
+                                              (p.seq, p.index)))
+        feed = Validity.from_trackers([tracker])
+        for ts_list in trades.values():
             ts_list.sort(key=lambda t: (t.ts_ns, t.trade_id is None, t.trade_id or 0, t.ref))
-            by_trade_id = sorted(ts_list, key=lambda t: (t.trade_id is None, t.trade_id or 0))
-            ids = [t for t in by_trade_id if t.trade_id is not None]
-            for a, b in zip(ids, ids[1:]):
-                if b.trade_id != a.trade_id + 1:
-                    diag["trade_id_gaps"] += 1
-                    unhealthy[sym].append((min(a.ts_ns, b.ts_ns), max(a.ts_ns, b.ts_ns)))
-                if b.ts_ns < a.ts_ns:
-                    diag["ts_regressions"] += 1
-            for t in ts_list:
-                if t.trade_id is None:  # continuity cannot be verified around it
-                    unhealthy[sym].append((t.ts_ns, t.ts_ns))
-        for sym, times in bad.items():
-            unhealthy[sym] += [(ts, ts) for ts in times]
-        for sym in unhealthy:
-            unhealthy[sym] = _merge(unhealthy[sym])
-        return cls(dict(trades), sorted(segments), dict(unhealthy), diag, tolerance)
-
-    def covered(self, ts_ns: int) -> bool:
-        i = bisect.bisect_right(self.segments, (ts_ns, float("inf"))) - 1
-        return i >= 0 and self.segments[i][0] <= ts_ns <= self.segments[i][1]
+        return cls(dict(trades), feed, Counter(tracker.diag), tolerance)
 
     def healthy(self, symbol: str, item_ts_ns: int) -> bool:
         """Can the absence of a matching trade at this item time be trusted?"""
         us = item_ts_ns // US * US
-        lo, hi = us - self.tolerance.before_ns, us + self.tolerance.after_ns
-        if not (self.covered(lo) and self.covered(hi)):
-            return False
-        # a bad print at time τ could have matched any item whose window [lo, hi] contains τ
-        for a, b in self.unhealthy.get(symbol, ()):
-            if a <= hi and b >= lo:
-                return False
-        return True
-
-
-def _parse_trade(item: dict, ts: int, ref: tuple[int, int], diag: Counter) -> Trade | None:
-    try:
-        price, qty = Decimal(str(item["price"])), Decimal(str(item["qty"]))
-    except (KeyError, ArithmeticError, ValueError):
-        diag["unusable_trade"] += 1
-        return None
-    if not (price.is_finite() and qty.is_finite() and price > 0 and qty > 0):
-        diag["unusable_trade"] += 1
-        return None
-    side = {"buy": Side.BUY, "sell": Side.SELL}.get(item.get("side"))
-    if side is None:
-        diag["invalid_side"] += 1
-    tid = item.get("trade_id")
-    tid = tid if isinstance(tid, int) and not isinstance(tid, bool) else None
-    return Trade(item["symbol"], side, price, qty, tid, ts, item.get("ord_type"), ref)
-
-
-def _merge(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    out: list[tuple[int, int]] = []
-    for a, b in sorted(intervals):
-        if out and a <= out[-1][1]:
-            out[-1] = (out[-1][0], max(out[-1][1], b))
-        else:
-            out.append((a, b))
-    return out
+        return self.feed.covers(TRADES, symbol, us - self.tolerance.before_ns, us + self.tolerance.after_ns)
 
 
 # --- attribution ------------------------------------------------------------------------------------------
@@ -308,12 +209,17 @@ class _Pools:
 
 
 def attribute_trades(cfg: SimConfig, index: TradeIndex, files: Sequence[Path] | None = None,
-                     records: Iterable[StreamRecord] | None = None) -> TradeAttribution:
-    """One pass over the L3 recording: label every plausible execution in checksum-valid items."""
+                     records: Iterable[StreamRecord] | None = None,
+                     validity: Validity | None = None) -> TradeAttribution:
+    """One pass over the L3 recording: label every plausible execution in a trusted item (one that
+    lies inside a valid L3 interval of the validity table, built from the same records if not given)."""
     if (files is None) == (records is None):
         raise ValueError("give exactly one of files or records")
     if records is None:  # exactly what HistoricalReplayEngine.run reads, so seq (and refs) agree
         records = RecordingReader(files=files, symbols=cfg.symbols, gap_ns=cfg.gap_ns)
+    if validity is None:
+        records = list(records)
+        validity = Validity.build(l3_records=records, symbols=cfg.symbols)
     tol = index.tolerance
     pools = _Pools(index)
     books: dict[str, SimL3Book] = {}
@@ -323,9 +229,11 @@ def attribute_trades(cfg: SimConfig, index: TradeIndex, files: Sequence[Path] | 
     red_qty: dict = defaultdict(Decimal)
     l3_span: dict[str, list[int]] = {}
     for rec in records:
-        if rec.kind == KIND_META:
+        if rec.kind == KIND_META:  # a rotation keeps the books; a precision or depth change cannot
+            if meta is not None and (meta.get("pairs") != rec.payload.get("pairs")
+                                     or meta.get("depth") != rec.payload.get("depth")):
+                books.clear()
             meta = rec.payload
-            books.clear()
             continue
         if rec.kind == KIND_TRUNCATED:
             books.clear()
@@ -341,8 +249,10 @@ def attribute_trades(cfg: SimConfig, index: TradeIndex, files: Sequence[Path] | 
                 p = meta["pairs"][sym]
                 book = books[sym] = SimL3Book(PairInfo(sym, p["price_precision"], p["qty_precision"]), meta["depth"])
             ok = book.apply(msg_type, item, position=rec)
-            if msg_type != "update" or ok is not True:
-                continue  # only events of a checksum-valid item are trusted (R8, I7)
+            if msg_type != "update" or validity.item_interval(L3, sym, rec.pos) is None:
+                continue  # only events of a trusted item count (R8, I7)
+            if ok is not True:  # the table and the book disagree: a bug, never a data condition
+                raise RuntimeError(f"{sym} item at {rec.file.name}:{rec.line_no} is trusted but its checksum is {ok!r}")
             try:
                 item_ts = parse_rfc3339_ns(item.get("timestamp"))
             except ValueError:

@@ -113,15 +113,15 @@ def test_run_writes_every_file_with_linked_rows(tmp_path, capsys):
     assert f["in_horizon"] and not f["after_cross"] and not f["is_cross_event"]
 
     # quality events and the manifest
-    assert [q["kind"] for q in quality] == ["SESSION_RESTART", "SNAPSHOT_FIRST", "END_OF_DATA"]
-    assert quality[0]["detail"] == {"file": l3[0].name} and quality[1]["line_no"] == 2
+    assert [q["kind"] for q in quality] == ["SNAPSHOT_FIRST", "END_OF_DATA"]  # a meta line is not a break
+    assert quality[0]["file"] == l3[0].name and quality[0]["line_no"] == 2
     assert man["schema_version"] == 1 and man["run"]["evidence_mode"] == "l3_only"
     assert man["run"]["cross_rule"] == "stop" and man["config"]["order_qty"] == {SYM: "0.5"}
     assert man["schedule"]["n_requests"] == 8 and man["inputs"]["trades"] == []
     assert man["inputs"]["l3"][0]["sha256"] == hashlib.sha256(l3[0].read_bytes()).hexdigest()
     assert set(man["code"]) == {"commit", "branch", "dirty", "changed_files"}
     assert man["summary"]["strategies"]["join_best"]["placed"] == 6
-    assert man["quality"]["incidents"] == {SYM: 1}
+    assert man["quality"]["incidents"] == {}
     for name in DATA_FILES:
         assert man["files"][name]["sha256"] == hashlib.sha256((run_dir / name).read_bytes()).hexdigest()
     assert {"started_utc", "wall_seconds", "argv"} <= set(man["runtime"])
@@ -289,8 +289,10 @@ def test_multi_file_replay_in_hour_order(tmp_path):
     tape.new_file()  # an hourly rotation: the next file starts with stale updates, then a snapshot
     tape.update(6_600, asks=[order("A8", "100.8", "1.0", "add")])
     book = tape.sealer.book
+    # A8 was cancelled while the recorder resubscribed: the snapshot differs from the running book (D4)
     tape.snapshot(6_700, bids=[order(oid, str(px), str(q)) for px, lvl in book.bids.items() for oid, q in lvl.items()],
-                  asks=[order(oid, str(px), str(q)) for px, lvl in book.asks.items() for oid, q in lvl.items()])
+                  asks=[order(oid, str(px), str(q)) for px, lvl in book.asks.items() for oid, q in lvl.items()
+                        if oid != "A8"])
     tape.update(8_100, bids=[order("C1", "99.9", "4.0", "modify")])
     tape.update(9_900, asks=[order("A8", "100.8", "1.0", "delete")])
     l3 = tape.write(tmp_path / "raw")
@@ -299,10 +301,10 @@ def test_multi_file_replay_in_hour_order(tmp_path):
     man = manifest(run_dir)
     assert [f["name"] for f in man["inputs"]["l3"]] == [p.name for p in l3]
     quality = rows(run_dir, "quality.jsonl")
-    assert [q["kind"] for q in quality] == ["SESSION_RESTART", "SNAPSHOT_FIRST", "SESSION_RESTART", "RESNAPSHOT",
-                                            "END_OF_DATA"]
-    assert [q["file"] for q in quality[:4]] == [l3[0].name, l3[0].name, l3[1].name, l3[1].name]
-    assert man["quality"]["incidents"] == {SYM: 2} and man["quality"]["counters"][SYM]["skipped_unsynced"] == 1
+    assert [q["kind"] for q in quality] == ["SNAPSHOT_FIRST", "SESSION_RESTART", "END_OF_DATA"]
+    assert [q["file"] for q in quality[:2]] == [l3[0].name, l3[1].name]
+    # the rotation's stale update is still trusted (same connection, checksum verified); the break is its snapshot
+    assert man["quality"]["incidents"] == {SYM: 1} and man["quality"]["counters"][SYM].get("skipped_unsynced", 0) == 0
 
     got = {r["decision_ts_ns"]: r for r in rows(run_dir, "orders.jsonl") if r["strategy"] == "join_best"}
     live = got[at(6_005)]  # live across the file boundary: censored there, and excluded by the coverage filter

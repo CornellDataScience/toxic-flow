@@ -59,6 +59,8 @@ from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 
+from toxicflow.validity import Validity
+
 from .config import SimConfig
 from .execution import CROSS_RULES, POLICY_NAMES, FillRecorder, PolicyOutcome, settle
 from .markouts import (DEFAULT_MARKOUT_HORIZONS_NS, MidSample, drift_bps, edge_bps, sample_mids, signed_markout_bps,
@@ -364,20 +366,23 @@ def evaluate_modes(cfg: SimConfig, strategies: Sequence[OrderPlacementStrategy],
                    markout_horizons_ns: Sequence[int] = DEFAULT_MARKOUT_HORIZONS_NS,
                    policies: Sequence[str] = POLICY_NAMES, trade_files: Sequence[Path] | None = None,
                    tolerance: MatchTolerance = DEFAULT_TOLERANCE, modes: Sequence[str] | None = None,
-                   cross_rule: str = "ignore") -> tuple[ReplayResult, dict[str, EvaluationReport]]:
+                   cross_rule: str = "ignore", validity: Validity | None = None,
+                   ) -> tuple[ReplayResult, dict[str, EvaluationReport]]:
     """One replay, one mid-sampling pass, one report per evidence mode (default: 'l3_only', plus
     'trades' when `trade_files` are given), so the two modes are compared on identical orders."""
     attribution = None
+    if validity is None:  # one table for every pass below (DECISIONS.md D2)
+        validity = Validity.from_files(files, symbols=cfg.symbols, gap_ns=cfg.gap_ns)
     if trade_files:
         index = TradeIndex.from_files(trade_files, cfg.symbols, gap_ns=cfg.gap_ns, tolerance=tolerance)
-        attribution = attribute_trades(cfg, index, files=files)
-    eng = HistoricalReplayEngine(cfg, strategies, schedule, on_reach=FillRecorder(attribution))
+        attribution = attribute_trades(cfg, index, files=files, validity=validity)
+    eng = HistoricalReplayEngine(cfg, strategies, schedule, on_reach=FillRecorder(attribution), validity=validity)
     result = eng.run(files)
     if modes is None:
         modes = EVIDENCE_MODES if attribution is not None else ("l3_only",)
     times = required_mid_times(result, cfg, horizon_ns, markout_horizons_ns, policies, evidence=modes,
                                cross_rule=cross_rule)
-    mids = sample_mids(cfg, times, files=files)
+    mids = sample_mids(cfg, times, files=files, validity=validity)
     reports = {m: analyze(result, cfg, mids, horizon_ns, markout_horizons_ns, policies,
                           strategies=[s.name for s in strategies], evidence=m, attribution=attribution,
                           cross_rule=cross_rule)

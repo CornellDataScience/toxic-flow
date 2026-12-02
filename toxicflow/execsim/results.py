@@ -33,20 +33,19 @@ from .models import BookView, PlacementRequest, ReachEvent, SkipReason
 from .orders import SimulatedOrder
 
 
-DISCONTINUITY_KINDS = frozenset({"SESSION_RESTART", "RECV_GAP", "TRUNCATED", "DESYNC", "RESNAPSHOT"})
+DISCONTINUITY_KINDS = frozenset({"SESSION_RESTART", "RECV_GAP", "TRUNCATED", "DESYNC", "RESNAPSHOT", "RECONNECT",
+                                 "TS_BACKWARDS", "BAD_TIMESTAMP"})
 
 
 @dataclass(frozen=True, slots=True)
 class QualityEvent:
     """A discontinuity or data-quality observation, in stream order.
 
-    One break in the data usually produces several records: a checksum failure is
-    DESYNC and, when the book is reloaded, RESNAPSHOT; an hourly file boundary is
-    SESSION_RESTART and then RESNAPSHOT. All records are kept for diagnostics, and
-    `incident` groups them: a discontinuity raised while the symbol is synced opens
-    a new incident, one raised while it is still broken joins the open one, and the
-    next sync closes it. Count incidents as distinct (symbol, incident) pairs, never
-    as records. Non-discontinuity kinds have incident None.
+    A discontinuity record is the end of one valid L3 interval of the validity
+    table (toxicflow.validity): its kind follows the interval's end_reason
+    (replay.END_REASONS) and `incident` numbers the breaks per symbol, so each
+    break is one record. Count incidents as distinct (symbol, incident) pairs.
+    Non-discontinuity kinds have incident None.
     """
 
     ts_ns: int  # the symbol's guarded clock when it was seen

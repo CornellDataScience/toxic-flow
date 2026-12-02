@@ -1,145 +1,88 @@
-"""Find the time intervals where recorded L3 data is trustworthy, and report data quality.
+"""Pipeline stage `validity`: when can the recorded data be trusted?
 
-    python scripts/valid_intervals.py                                  # every file under data/raw/l3/
-    python scripts/valid_intervals.py data/raw/l3/2026-10-18/*.jsonl.gz --gap 5 --min-duration 60
+    python scripts/valid_intervals.py                 # every file under data/raw/{l3,public}
+    python scripts/valid_intervals.py --list          # also print every interval
+    python scripts/valid_intervals.py --force         # rebuild even if the output is current
 
-Replays L3 recordings (in file-name = time order) through the local book. A
-symbol's data counts as valid from a snapshot with a matching checksum until
-the first problem: a checksum failure, a silence longer than --gap seconds, a
-reconnect, a file boundary, or the end of the data. See
-toxicflow/kraken/intervals.py for the exact rules.
+Runs toxicflow.validity (the one implementation, DECISIONS.md D1 to D4) over the L3 and
+public recordings and writes, under --out (default data/derived/validity/):
 
-Outputs:
-  - a table of valid intervals per symbol (also written as CSV, see --csv)
-  - a summary: checksum pass rate, desync periods, longest message gap, and
-    the share of recorded time that is valid
+    valid_intervals.parquet  one row per valid interval: symbol, feed (l3 | l2 | trades), start_ns,
+                             end_ns (exchange time, inclusive), start_reason, end_reason,
+                             start_recv_ns, end_recv_ns, start_pos, end_pos, items, resyncs
+    coverage.json            checksum pass rates, desyncs, gaps, reconnects, continuous vs breaking
+                             resyncs, % valid time, interval-length distribution
+    provenance.json          inputs, config and code that produced them
+
+The output is skipped when provenance.json shows the same inputs, config and code.
 """
 
 import argparse
-import csv
 import sys
-from collections import Counter
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # import toxicflow without pip install -e
 
-from toxicflow.conventions import GAP_S
+from toxicflow.conventions import CONFIG, GAP_NS, S, SYMBOLS
 from toxicflow.kraken.config import DATA_DIR
-from toxicflow.kraken.intervals import IntervalTracker
-from toxicflow.kraken.recorder import read_recording
-from toxicflow.provenance import write_provenance
+from toxicflow.provenance import is_current, write_provenance
+from toxicflow.validity import TABLE_FILE, Validity, format_coverage
+
+STAGE = "validity"
+DEFAULT_OUT = DATA_DIR / "derived" / "validity"
 
 
 def utc(ns: int) -> str:
     return datetime.fromtimestamp(ns / 1e9, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
-def hms(seconds: float) -> str:
-    h, rem = divmod(seconds, 3600)
-    m, s = divmod(rem, 60)
-    return f"{int(h)}h{int(m):02d}m{s:04.1f}s" if h else f"{int(m)}m{s:04.1f}s" if m else f"{s:.1f}s"
+def stage_config(symbols) -> dict:
+    return {"symbols": list(symbols), "gap_ns": GAP_NS, "conventions": CONFIG.as_dict()}
 
 
-def print_table(intervals) -> None:
-    header = f"{'symbol':<9} {'start (UTC)':<23} {'end (UTC)':<23} {'duration':>12} {'start_reason':<16} {'end_reason':<14} {'updates':>8}"
-    print(header)
-    print("-" * len(header))
-    for iv in intervals:
-        print(
-            f"{iv.symbol:<9} {utc(iv.start_ns):<23} {utc(iv.end_ns):<23} {hms(iv.duration_s):>12} "
-            f"{iv.start_reason:<16} {iv.end_reason:<14} {iv.updates:>8}"
-        )
+def run(l3_files, public_files, out: Path, symbols=SYMBOLS, force: bool = False, quiet: bool = False) -> Validity:
+    """Build (or reuse) the validity table for these recordings. Returns it."""
+    inputs = [*l3_files, *public_files]
+    cfg = stage_config(symbols)
+    if not force and (out / TABLE_FILE).exists() and is_current(out, STAGE, cfg, inputs):
+        if not quiet:
+            print(f"validity: up to date in {out}", file=sys.stderr)
+        return Validity.read(out)
+    t0 = time.time()
+    v = Validity.from_files(l3_files, public_files, symbols=symbols, gap_ns=GAP_NS)
+    v.write(out)
+    write_provenance(out, cfg, inputs, stage=STAGE,
+                     extra={"rows": len(v.table), "content_hash": v.content_hash(), "seconds": round(time.time() - t0)})
+    if not quiet:
+        print(f"validity: built in {time.time() - t0:.0f}s -> {out}", file=sys.stderr)
+    return v
 
 
-def write_csv(path: Path, intervals) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", newline="") as fh:
-        w = csv.writer(fh)
-        w.writerow(["symbol", "start_utc", "end_utc", "start_ns", "end_ns", "duration_s", "start_reason", "end_reason", "updates"])
-        for iv in intervals:
-            w.writerow([iv.symbol, utc(iv.start_ns), utc(iv.end_ns), iv.start_ns, iv.end_ns,
-                        f"{iv.duration_s:.3f}", iv.start_reason, iv.end_reason, iv.updates])
-
-
-def print_summary(t: IntervalTracker, intervals, args) -> None:
-    span = t.span_s
-    print("\n=== Summary ===")
-    print(f"recording:        {utc(t.first_ns)} -> {utc(t.last_ns)} UTC ({hms(span)}), "
-          f"{len(args.files)} file(s), {t.sessions} writer session(s), {t.reconnects} reconnect(s)")
-    print(f"longest msg gap:  {t.longest_gap_s:.2f}s (starting {utc(t.longest_gap_at_ns)} UTC)" if t.longest_gap_at_ns else
-          "longest msg gap:  n/a")
-    print(f"gaps > {args.gap:g}s:      {len(t.gaps)} totalling {sum(g for _, g in t.gaps):.1f}s")
-    for start, g in sorted(t.gaps, key=lambda x: -x[1])[:10]:
-        print(f"    {utc(start)} UTC  {g:.1f}s")
-    if args.min_duration:
-        print(f"min interval:     {args.min_duration:g}s (shorter valid intervals are dropped and count as invalid)")
-
-    total_valid = 0.0
-    total_ok = total_fail = 0
-    for sym, st in sorted(t.stats.items()):
-        ivs = [iv for iv in intervals if iv.symbol == sym]
-        valid = sum(iv.duration_s for iv in ivs)
-        total_valid += valid
-        total_ok += st.checksum_ok
-        total_fail += st.checksum_fail
-        rate = st.checksum_pass_rate
-        ends = Counter(iv.end_reason for iv in ivs)
-        print(f"\n{sym}")
-        print(f"  checksum pass rate     {100 * rate:.4f}%  ({st.checksum_ok:,} ok / {st.checksum_fail:,} fail)" if rate is not None
-              else "  checksum pass rate     n/a")
-        print(f"  desync periods         {st.desync_periods}"
-              + (f"  (total {sum(st.desync_s):.1f}s, longest {max(st.desync_s):.1f}s, median {sorted(st.desync_s)[len(st.desync_s) // 2]:.2f}s)"
-                 if st.desync_s else ""))
-        print(f"  resync breaks          {ends['resnapshot']}  (fresh snapshot mid-interval: the recorder resynced, "
-              f"so there's a short hole even though our book still matched)")
-        print(f"  snapshots / updates    {st.snapshots:,} / {st.updates:,}  (skipped while unsynced: {st.skipped_unsynced:,})")
-        print(f"  valid intervals        {len(ivs)}  (longest {hms(max((iv.duration_s for iv in ivs), default=0))}, "
-              f"median {hms(sorted(iv.duration_s for iv in ivs)[len(ivs) // 2] if ivs else 0)})")
-        print(f"  interval end reasons   {dict(ends.most_common())}")
-        if st.longest_update_gap_at_ns:
-            print(f"  longest update gap     {st.longest_update_gap_s:.2f}s inside a valid interval (starting {utc(st.longest_update_gap_at_ns)} UTC)")
-        print(f"  valid time             {hms(valid)} of {hms(span)} = {100 * valid / span if span else 0:.2f}%")
-
-    n = len(t.stats)
-    checked = total_ok + total_fail
-    print(f"\nOVERALL ({n} symbol(s))")
-    print(f"  checksum pass rate     {100 * total_ok / checked if checked else 0:.4f}%")
-    print(f"  desync periods         {sum(st.desync_periods for st in t.stats.values())}")
-    print(f"  resync breaks          {sum(1 for iv in intervals if iv.end_reason == 'resnapshot')}")
-    print(f"  longest message gap    {t.longest_gap_s:.2f}s")
-    print(f"  valid data             {100 * total_valid / (span * n) if span and n else 0:.2f}% of symbol-time")
-
-
-def main() -> None:
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("files", nargs="*", type=Path, help="L3 .jsonl.gz files (default: all under data/raw/l3/)")
-    parser.add_argument("--gap", type=float, default=GAP_S, help="silence longer than this (s) breaks validity (default: conventions.GAP_S)")
-    parser.add_argument("--min-duration", type=float, default=0.0, help="drop valid intervals shorter than this (s)")
-    parser.add_argument("--csv", type=Path, default=DATA_DIR / "derived" / "l3_valid_intervals.csv", help="interval table output")
-    parser.add_argument("--no-table", action="store_true", help="print only the summary")
-    args = parser.parse_args()
+    parser.add_argument("--l3", nargs="*", type=Path, help="L3 .jsonl.gz files (default: all under data/raw/l3/)")
+    parser.add_argument("--public", nargs="*", type=Path,
+                        help="public .jsonl.gz files (default: all under data/raw/public/)")
+    parser.add_argument("--symbols", nargs="*", default=list(SYMBOLS))
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--force", action="store_true", help="rebuild even if the output is current")
+    parser.add_argument("--list", action="store_true", help="print every interval")
+    args = parser.parse_args(argv)
 
-    args.files = sorted(args.files or (DATA_DIR / "raw" / "l3").glob("*/*.jsonl.gz"))
-    if not args.files:
-        sys.exit(f"no L3 files found under {DATA_DIR / 'raw' / 'l3'}")
-
-    tracker = IntervalTracker(args.gap)
-    for i, path in enumerate(args.files, 1):
-        print(f"[{i}/{len(args.files)}] {path.name}", file=sys.stderr, flush=True)
-        for rec in read_recording(path):
-            tracker.feed(*rec)
-    tracker.finish()
-
-    intervals = sorted((iv for iv in tracker.intervals if iv.duration_s >= args.min_duration),
-                       key=lambda iv: (iv.symbol, iv.start_ns))
-    if not args.no_table:
-        print_table(intervals)
-    write_csv(args.csv, intervals)
-    write_provenance(args.csv.parent, {"gap_s": args.gap, "min_duration": args.min_duration}, args.files,
-                     stage="valid_intervals_csv")
-    print_summary(tracker, intervals, args)
-    print(f"\ninterval table written to {args.csv}")
+    raw = DATA_DIR / "raw"
+    l3 = sorted(args.l3 if args.l3 is not None else (raw / "l3").glob("*/*.jsonl.gz"), key=lambda p: p.name)
+    pub = sorted(args.public if args.public is not None else (raw / "public").glob("*/*.jsonl.gz"),
+                 key=lambda p: p.name)
+    if not l3:
+        sys.exit(f"no L3 files found under {raw / 'l3'}")
+    v = run(l3, pub, args.out, args.symbols, args.force)
+    if args.list:
+        for r in v.table.itertuples():
+            print(f"{r.feed:6} {r.symbol:8} {utc(r.start_ns)} {utc(r.end_ns)} {(r.end_ns - r.start_ns) / S:10.1f}s "
+                  f"{r.start_reason:>14} -> {r.end_reason:<14} items {r.items:>8} resyncs {r.resyncs}")
+    print(format_coverage(v.coverage))
 
 
 if __name__ == "__main__":

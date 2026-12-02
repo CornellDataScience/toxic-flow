@@ -12,6 +12,7 @@ from toxicflow.execsim.replay import HistoricalReplayEngine
 from toxicflow.execsim.strategies import JoinBestStrategy
 from toxicflow.execsim.timeutil import MS, format_ns, parse_rfc3339_ns
 from toxicflow.kraken.book import L3Book
+from toxicflow.validity import Validity
 
 D = Decimal
 BUY, SELL = Side.BUY, Side.SELL
@@ -202,7 +203,11 @@ def test_timestamp_regression_is_guarded(tmp_path):
     tape.update(40)
     result = engine([req(25)]).run(tape.write(tmp_path))
     assert "TS_REGRESSION" in kinds(result) and result.counters[SYM]["ts_regressions"] == 1
-    assert list(result.orders[0].tracker.ahead_ids) == ["B2"]  # stream order still applies the delete
+    # exchange time going backwards ends the valid interval (toxicflow.validity): the order is censored
+    # at the last trusted item and the untrusted delete never moves its queue
+    (o,) = result.orders
+    assert (o.end_reason, o.end_ts) == (EndReason.CENSORED_TS_BACKWARDS, at(30))
+    assert list(o.tracker.ahead_ids) == ["B1", "B2"] and "TS_BACKWARDS" in kinds(result)
 
 
 # --- skips ---------------------------------------------------------------------------------------
@@ -270,7 +275,8 @@ def test_desync_censors_then_snapshot_restores(tmp_path):  # scenario 13
     assert list(first.tracker.ahead_ids.items()) == [("B1", D("1.0")), ("B2", D("1.0"))]  # failed item unused
     assert skips(result) == {("buy@25", SkipReason.UNSYNCED)}
     assert orders["buy@45"].state is OrderState.ENDED and orders["buy@45"].tracker.ahead_qty == D("2.4")
-    assert kinds(result).count("DESYNC") == 1 and "RESNAPSHOT" in kinds(result)
+    # the break is the desync; the snapshot at 40 opens the next valid interval and censors nothing
+    assert kinds(result).count("DESYNC") == 1 and "RESNAPSHOT" not in kinds(result)
     c = result.counters[SYM]
     assert (c["checksum_fail"], c["skipped_unsynced"]) == (1, 1)
 
@@ -291,34 +297,54 @@ def test_resnapshot_censors_live_orders_and_keeps_reaches(tmp_path):  # scenario
     assert orders["buy@55"].end_reason is EndReason.CENSORED_END_OF_DATA
 
 
-def test_receive_gap_censors_and_needs_one_valid_item(tmp_path):  # scenario 16
+def test_receive_gap_censors_and_needs_a_snapshot(tmp_path):  # scenario 16, under D3
     tape = Tape()
     tape.snapshot(0)
     tape.update(10)
     tape.update(6_100, recv_ms=6_100)  # 6 s of silence: the reader yields a gap marker first
-    tape.update(6_200)
-    result = engine([req(5), req(3_000), req(6_150)], horizon_ms=10_000).run(tape.write(tmp_path))
+    tape.update(6_200)                 # still untrusted: nothing proves the book survived the gap
+    tape.snapshot(6_300)
+    tape.update(6_400)
+    result = engine([req(5), req(3_000), req(6_150), req(6_350)], horizon_ms=10_000).run(tape.write(tmp_path))
     orders = by_id(result)
     assert (orders["buy@5"].end_reason, orders["buy@5"].end_ts) == (EndReason.CENSORED_RECV_GAP, at(10))
-    assert skips(result) == {("buy@3000", SkipReason.DATA_GAP)}
-    assert orders["buy@6150"].inserted_ts == at(6_150)
+    assert skips(result) == {("buy@3000", SkipReason.UNSYNCED), ("buy@6150", SkipReason.UNSYNCED)}
+    assert orders["buy@6350"].inserted_ts == at(6_350)
     assert "RECV_GAP" in kinds(result)
 
 
-def test_file_boundary_restarts_the_session(tmp_path):
+def test_seamless_file_boundary_keeps_orders(tmp_path):
+    """Hourly rotation on the same connection: updates of the old subscription, then a snapshot equal to
+    the running book (D4). Nothing breaks."""
+    tape = Tape()
+    tape.snapshot(0)
+    tape.update(10)
+    tape.new_file()
+    tape.update(20, bids=[order("B1", "100.0", "0.5", "modify")])
+    tape.snapshot(30, bids=[order("B1", "100.0", "0.5"), order("B2", "100.0", "2.0")])
+    tape.update(40)
+    result = engine([req(5), req(25), req(35)]).run(tape.write(tmp_path))
+    orders = by_id(result)
+    assert {o.end_reason for o in orders.values()} == {EndReason.CENSORED_END_OF_DATA}
+    assert skips(result) == set() and result.counters[SYM]["continuous_resyncs"] == 1
+    assert "SESSION_RESTART" not in kinds(result)
+    assert orders["buy@5"].tracker.advanced_qty == D("0.5")  # the update after the rotation moved its queue
+
+
+def test_file_boundary_with_a_different_snapshot_restarts_the_session(tmp_path):
     tape = Tape()
     tape.snapshot(0)
     tape.update(10)
     tape.new_file()
     tape.update(20, bids=[order("B1", "100.0", "0.5", "modify")])  # old subscription, before the snapshot
-    tape.snapshot(30)
+    tape.snapshot(30)  # B1 back at 1.0: events were lost during the resubscription
     tape.update(40)
     result = engine([req(5), req(25), req(35)]).run(tape.write(tmp_path))
     orders = by_id(result)
-    assert (orders["buy@5"].end_reason, orders["buy@5"].end_ts) == (EndReason.CENSORED_SESSION_RESTART, at(10))
+    assert (orders["buy@5"].end_reason, orders["buy@5"].end_ts) == (EndReason.CENSORED_SESSION_RESTART, at(20))
     assert skips(result) == {("buy@25", SkipReason.UNSYNCED)}
     assert orders["buy@35"].end_reason is EndReason.CENSORED_END_OF_DATA
-    assert result.counters[SYM]["skipped_unsynced"] == 1 and kinds(result).count("SESSION_RESTART") == 2
+    assert kinds(result).count("SESSION_RESTART") == 1
 
 
 def test_truncated_file_censors(tmp_path):
@@ -330,7 +356,7 @@ def test_truncated_file_censors(tmp_path):
     result = engine([req(5)]).run([path])
     (o,) = result.orders
     assert (o.end_reason, o.end_ts) == (EndReason.CENSORED_TRUNCATED, at(10))
-    assert kinds(result) == ["SESSION_RESTART", "SNAPSHOT_FIRST", "TRUNCATED", "END_OF_DATA"]
+    assert kinds(result) == ["SNAPSHOT_FIRST", "TRUNCATED", "END_OF_DATA"]
 
 
 def test_depth_exit_ends_order(tmp_path):  # scenario 15
@@ -360,6 +386,7 @@ def test_replay_with_orders_keeps_the_historical_book(tmp_path):  # invariant I1
     files = tape.write(tmp_path)
     eng = engine([req(ms, side) for ms in range(5, 300, 20) for side in (BUY, SELL)], horizon_ms=50)
     plain = None
+    eng.validity = Validity.from_files(files, symbols=[SYM])  # process_record() needs the table up front
     for rec in RecordingReader(files=files):
         eng.process_record(rec)
         if rec.kind == KIND_META:
@@ -441,24 +468,25 @@ def test_failed_checksum_item_produces_no_reach(tmp_path):  # I7 with a would-be
 # --- quality incidents ------------------------------------------------------------------------------
 
 
-def test_records_of_one_break_share_an_incident(tmp_path):
+def test_each_break_is_one_incident(tmp_path):
+    """A break is the end of a valid interval (toxicflow.validity), so it is one record and one incident;
+    whatever happens while no interval is open is not another break."""
     tape = Tape()
     tape.snapshot(0)
     tape.update(10)
-    tape.update(20, corrupt=True)  # incident 2: DESYNC ...
-    tape.snapshot(30)  # ... and the RESNAPSHOT that repairs it
+    tape.update(20, corrupt=True)  # incident 1: DESYNC
+    tape.snapshot(30)  # opens the next interval: not a break
     tape.update(40)
-    tape.update(6_100, recv_ms=6_100)  # incident 3: RECV_GAP, validated by this same item
-    tape.update(12_200, recv_ms=12_200)  # incident 4: a second gap after validation is a new break
-    tape.update(18_300, recv_ms=18_300, corrupt=True)  # incident 5: RECV_GAP then DESYNC before validation
-    tape.snapshot(18_310, recv_ms=18_310)  # ... and its RESNAPSHOT
+    tape.update(6_100, recv_ms=6_100)  # incident 2: RECV_GAP; untrusted until a snapshot
+    tape.update(12_200, recv_ms=12_200)  # a second gap while broken: no new incident
+    tape.snapshot(12_300, recv_ms=12_300)
+    tape.update(18_300, recv_ms=18_300, corrupt=True)  # incident 3: RECV_GAP (the corrupt item is after it)
+    tape.snapshot(18_310, recv_ms=18_310)
     tape.new_file()
-    tape.update(18_320, recv_ms=18_320)  # incident 6: SESSION_RESTART ...
-    tape.snapshot(18_330, recv_ms=18_330)  # ... and RESNAPSHOT
+    tape.update(18_320, recv_ms=18_320, bids=[order("B1", "100.0", "0.5", "modify")])
+    tape.snapshot(18_330, recv_ms=18_330)  # incident 4: the snapshot after the rotation differs (D4)
     result = engine([]).run(tape.write(tmp_path))
     breaks = [(q.kind, q.incident) for q in result.quality if q.incident is not None]
-    assert breaks == [("SESSION_RESTART", 1), ("DESYNC", 2), ("RESNAPSHOT", 2), ("RECV_GAP", 3), ("RECV_GAP", 4),
-                      ("RECV_GAP", 5), ("DESYNC", 5), ("RESNAPSHOT", 5), ("SESSION_RESTART", 6),
-                      ("RESNAPSHOT", 6)]
-    assert len({(q.symbol, q.incident) for q in result.quality if q.incident is not None}) == 6
+    assert breaks == [("DESYNC", 1), ("RECV_GAP", 2), ("RECV_GAP", 3), ("SESSION_RESTART", 4)]
+    assert len({(q.symbol, q.incident) for q in result.quality if q.incident is not None}) == 4
     assert all(q.incident is None for q in result.quality if q.kind in ("SNAPSHOT_FIRST", "END_OF_DATA"))

@@ -142,6 +142,12 @@ class Book:
         if not level:
             del book_side[loc[1]]
 
+    def clear(self) -> None:
+        """Empty the book in place (a snapshot message is about to reload it)."""
+        self.bids.clear()
+        self.asks.clear()
+        self.orders.clear()
+
     def copy(self) -> "Book":
         new = Book(self.pair, self.depth)
         new.bids = SortedDict(_neg, {p: dict(lvl) for p, lvl in self.bids.items()})

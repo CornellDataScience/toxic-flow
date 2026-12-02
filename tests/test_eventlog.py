@@ -1,10 +1,13 @@
 from decimal import Decimal
 
+from toxicflow.execsim.reader import records_from
 from toxicflow.kraken.book import L3Book, PairInfo
 from toxicflow.kraken.eventlog import EVENT_COLUMNS, TRADE_COLUMNS, EventLogBuilder, TradeIndex, parse_ts_ns
+from toxicflow.validity import Validity
 
 SYM = "BTC/USD"
 META = {"stream": "l3", "depth": 10, "pairs": {SYM: {"price_precision": 1, "qty_precision": 8}}}
+PUB_META = {**META, "stream": "public"}
 S = 1_000_000_000
 T0 = parse_ts_ns("2026-10-18T02:00:00Z")
 
@@ -38,9 +41,16 @@ class Feed:
         self.item(sec, "snapshot", bids, asks)
 
 
+def book_tick(sec):
+    """An L2 book message: it shows the public stream live at that exchange time (trade-feed coverage)."""
+    return {"channel": "book", "type": "update", "data": [{"symbol": SYM, "bids": [], "asks": [], "checksum": 0,
+                                                         "timestamp": ts(sec) if sec >= 0 else None}]}
+
+
 def public(trades, until_s=60):
-    """Heartbeats every second (a healthy feed) plus trade messages: (sec, taker_side, price, qty, trade_id)."""
-    recs = [(T0 + i * S, None) for i in range(-2, until_s)]
+    """A healthy public stream (a book message every second) plus trade messages:
+    (sec, taker_side, price, qty, trade_id)."""
+    recs = [(T0 + i * S, book_tick(i) if i >= 0 else None) for i in range(-2, until_s)]
     for sec, side, price, qty, tid in trades:
         recs.append((T0 + round(sec * S), {"channel": "trade", "type": "update", "data": [
             {"symbol": SYM, "side": side, "price": Decimal(price), "qty": Decimal(qty), "ord_type": "market",
@@ -49,10 +59,18 @@ def public(trades, until_s=60):
 
 
 def build(feed, trade_records, **kw):
+    """Validity (L3 + trade feed) from the same synthetic streams, then the event log."""
+    l3 = list(records_from(feed.records))
+    pub_lines = [(T0 - 3 * S, "meta", PUB_META)] + [
+        (recv, "msg", msg if msg is not None and msg.get("data", [{}])[0].get("timestamp") else {"channel": "heartbeat"})
+        for recv, msg in trade_records]
+    validity = Validity.build(l3_records=l3, public_records=records_from(pub_lines))
     rows = []
-    b = EventLogBuilder(TradeIndex(trade_records), rows.append, **kw)
-    for rec in feed.records:
-        b.feed(*rec)
+    trades_only = [(recv, msg if msg is not None and msg.get("channel") == "trade" else None)
+                   for recv, msg in trade_records]
+    b = EventLogBuilder(TradeIndex(trades_only, validity), rows.append, validity, **kw)
+    for rec in l3:
+        b.feed(rec)
     b.finish()
     events = [dict(zip(EVENT_COLUMNS, r)) for r in rows]
     trades = [dict(zip(TRADE_COLUMNS, r)) for r in b.trade_rows()]

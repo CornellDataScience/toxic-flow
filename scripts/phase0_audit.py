@@ -4,19 +4,14 @@
     python scripts/phase0_audit.py data/raw/l3/2026-10-18/*.jsonl.gz --list
 
 Read-only; prints markdown to stdout. The clock is the item (matching-engine)
-timestamp, as in the design (§7.1 R2). Per symbol, a synced interval runs from a
-snapshot whose checksum passes until one of these discontinuities:
-
-    checksum    an update fails its checksum
-    resnapshot  a snapshot arrives while the book is synced (resync / reconnect)
-    file        the next file's meta line (every hourly file restarts the book)
-    gap         the reader's receive-gap marker (> --gap seconds of silence)
-    truncated   the reader's truncated-file marker
-
-A file boundary while the book is already unsynced is not counted again. The
-last interval ends at the end of the data, which censors rather than interrupts.
-Touch statistics are sampled once per second over synced time, so they are
-time-weighted. Modify events are classified only from items whose checksum passed.
+timestamp, as in the design (§7.1 R2). Synced intervals and discontinuities are
+the valid L3 intervals of toxicflow.validity (DECISIONS.md D2: one
+implementation); a discontinuity is an interval end, named by its end_reason
+(checksum_fail, resync_break, file_boundary, gap, reconnect, truncated,
+ts_backwards, ...). The last interval ends at the end of the data, which
+censors rather than interrupts. Touch statistics are sampled once per second
+over valid time, so they are time-weighted. Modify events are classified only
+from trusted items.
 """
 
 import argparse
@@ -30,12 +25,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # import toxicflow without pip install -e
 
 from toxicflow.conventions import EXPOSURE_HORIZONS_S, GAP_S
-from toxicflow.execsim.reader import KIND_GAP, KIND_META, KIND_TRUNCATED, RecordingReader, book_items, list_files
+from toxicflow.execsim.reader import KIND_META, RecordingReader, book_items, list_files
 from toxicflow.execsim.sim_book import SimL3Book
 from toxicflow.execsim.timeutil import S
 from toxicflow.execsim.timeutil import parse_rfc3339_ns as parse_ts_ns
 from toxicflow.kraken.book import PairInfo
 from toxicflow.kraken.config import DATA_DIR
+from toxicflow.validity import END_OF_DATA, L3, Validity
 
 HORIZONS_S = EXPOSURE_HORIZONS_S  # conventions
 
@@ -56,25 +52,12 @@ class SymbolAudit:
     discontinuities: list = field(default_factory=list)  # (ts_ns, cause)
     modifies: Counter = field(default_factory=Counter)
     touch: dict = field(default_factory=lambda: {"bid_qty": [], "ask_qty": [], "bid_n": [], "ask_n": []})
-    open_start: int | None = None
-    last_ts: int | None = None
+    interval: int | None = None  # the valid interval the last item was in
     next_sample: int | None = None
-
-    def open(self, ts: int) -> None:
-        self.open_start = self.next_sample = self.last_ts = ts
-
-    def close(self, cause: str, ts: int | None = None) -> None:
-        if self.open_start is None:
-            return
-        end = ts if ts is not None else self.last_ts
-        self.intervals.append((self.open_start, end, cause))
-        if cause != "end":
-            self.discontinuities.append((end, cause))
-        self.open_start = self.next_sample = None
 
     def sample_until(self, ts: int, book: SimL3Book) -> None:
         """Record the touch at each whole second since the last sample, using the state before this item."""
-        if self.open_start is None:
+        if self.next_sample is None:
             return
         while self.next_sample < ts:
             for side, prefix in (("bids", "bid"), ("asks", "ask")):
@@ -117,24 +100,28 @@ def horizon_share(intervals: list, horizon_ns: int) -> tuple[float | None, int]:
     return (hits / total if total else None), total
 
 
-def run(files: list[Path], gap_s: float, symbols: set[str] | None):
+def run(files: list[Path], gap_s: float, symbols: set[str] | None, validity: Validity | None = None):
+    if validity is None:
+        validity = Validity.from_files(files, symbols=symbols, gap_ns=int(gap_s * S))
     audits: dict[str, SymbolAudit] = {}
+    for sym in validity.symbols(L3):
+        a = audits.setdefault(sym, SymbolAudit())
+        for r in validity.intervals(L3, sym).itertuples():
+            cause = "end" if r.end_reason == END_OF_DATA else r.end_reason
+            a.intervals.append((r.start_ns, r.end_ns, cause))
+            if cause != "end":
+                a.discontinuities.append((r.end_ns, cause))
     per_file: dict[tuple[str, str], Counter] = {}
     books: dict[str, SimL3Book] = {}
     meta = None
     first_ts = None
     for rec in RecordingReader(files=files, gap_ns=int(gap_s * S), symbols=symbols):
         if rec.kind == KIND_META:
+            if meta is not None and (meta["pairs"] != rec.payload["pairs"] or meta["depth"] != rec.payload["depth"]):
+                books.clear()
             meta = rec.payload
-            for sym, a in audits.items():
-                a.close("file")
             for sym, p in meta["pairs"].items():
                 audits.setdefault(sym, SymbolAudit()).precisions.add((p["price_precision"], p["qty_precision"]))
-            books.clear()
-            continue
-        if rec.kind in (KIND_GAP, KIND_TRUNCATED):
-            for a in audits.values():
-                a.close(rec.kind)
             continue
         for msg_type, item in book_items(rec):
             sym = item["symbol"]
@@ -150,27 +137,23 @@ def run(files: list[Path], gap_s: float, symbols: set[str] | None):
             ts = parse_ts_ns(item["timestamp"])
             first_ts = ts if first_ts is None else first_ts
 
-            a.sample_until(ts, book)
-            if msg_type == "snapshot":
-                a.close("resnapshot", ts)
+            iv = validity.item_interval(L3, sym, rec.pos)
+            if iv != a.interval:  # entered (or left) a valid interval: sampling restarts at its start
+                a.interval = iv
+                a.next_sample = None if iv is None else validity.bounds(L3, sym, iv)[0]
+            else:
+                a.sample_until(ts, book)
             ok = book.apply(msg_type, item)
             key = {True: "ok", False: "checksum_fail", None: "unsynced"}[ok]
             for c in (a.counts, fc):
                 c[msg_type] += 1
                 c[key] += 1
                 c[f"{msg_type}_{key}"] += 1
-            if ok is True:
-                if a.open_start is None:
-                    a.open(ts)
-                a.last_ts = ts
+            if iv is not None:
                 for ev in book.last_events:
                     if ev.kind == "modify":
                         a.modifies[classify_modify(ev)] += 1
                         fc["modify"] += 1
-            elif ok is False:
-                a.close("checksum", ts)
-    for a in audits.values():
-        a.close("end")
     return audits, per_file, first_ts
 
 
@@ -228,7 +211,7 @@ def report(audits, per_file, first_ts, files, list_times: bool) -> None:
             print(f"| {sym} | {side} | {fmt_q(pct(qty, 0.1), qp)} | {fmt_q(pct(qty, 0.5), qp)} "
                   f"| {fmt_q(pct(qty, 0.9), qp)} | {pct(n, 0.5) if n else '-'} | {len(qty):,} |")
 
-    print("\n## 4. Modify events (checksum-valid items only)\n")
+    print("\n## 4. Modify events (trusted items only)\n")
     kinds = ("qty_decrease", "qty_increase", "price_change", "unchanged", "unknown_id")
     print("| symbol | modifies | " + " | ".join(k.replace("_", " ") for k in kinds) + " |")
     print("|---|---:|" + "---:|" * len(kinds))

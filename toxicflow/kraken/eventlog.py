@@ -1,8 +1,9 @@
 """Event log: every L3 order event and every trade, linked to each other.
 
-One pass over the L3 recordings (through IntervalTracker, so validity follows
-the same rules as scripts/valid_intervals.py) turns each level3 message into
-one row per order event, with the book state around it. Trades from the public
+One pass over the L3 recordings turns each level3 message into one row per
+order event, with the book state around it. Validity is read from the table of
+toxicflow.validity (an item is valid iff its message lies inside a valid L3
+interval), and trade-feed health from the same table's `trades` feed. Trades from the public
 stream are loaded first and matched to L3 reductions, so each reduction gets a
 label and each trade lists the L3 events it explains.
 
@@ -43,15 +44,16 @@ import re
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from decimal import Decimal
-from functools import lru_cache
 from pathlib import Path
 
 from toxicflow.conventions import GAP_S, S, book_side, maker_sign_of_taker, side_name
+from toxicflow.conventions import parse_ts_ns as _parse_ts_ns
 
-from .book import L3Book
-from .intervals import IntervalTracker
+from toxicflow.execsim.reader import KIND_META, KIND_MSG, StreamRecord
+from toxicflow.validity import L3, TRADES, Validity
+
+from .book import L3Book, PairInfo
 from .ws import loads
 
 ZERO = Decimal(0)
@@ -72,19 +74,13 @@ TRADE_COLUMNS = [
 
 # -- helpers -----------------------------------------------------------------
 
-@lru_cache(maxsize=8192)
-def _epoch_s(base: str) -> int:
-    return int(datetime.strptime(base, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
-
-
 def parse_ts_ns(ts) -> int | None:
-    """'2026-10-18T02:06:55.103101894Z' -> integer ns since the epoch (no float rounding)."""
+    """'2026-10-18T02:06:55.103101894Z' -> integer ns since the epoch; None for None, ints pass through."""
     if ts is None:
         return None
     if isinstance(ts, int):
         return ts
-    base, _, frac = ts.rstrip("Z").partition(".")
-    return _epoch_s(base) * S + int(frac.ljust(9, "0")[:9])
+    return _parse_ts_ns(ts)
 
 
 def dec(x) -> str:
@@ -226,24 +222,15 @@ def read_public(paths: Iterable[Path]) -> Iterator[tuple[int, dict | None]]:
 
 
 class TradeIndex:
-    """All trades, indexed by (symbol, book side hit, price), plus trade-feed coverage.
+    """All trades, indexed by (symbol, book side hit, price), plus trade-feed health.
 
-    The feed counts as healthy at time t when the public stream was recording
-    (no receive gap > gap_s) and trade_id has no jump around t. Holes are padded
-    by `pad_ns` because receive time and exchange time differ slightly.
+    Health is the `trades` feed of toxicflow.validity: t is healthy when it lies inside a valid
+    trade-feed interval (stream live, trade_ids contiguous, no unusable or conflicting print).
     """
 
-    def __init__(self, records: Iterable[tuple[int, dict | None]], gap_s: float = GAP_S, pad_ns: int = S):
+    def __init__(self, records: Iterable[tuple[int, dict | None]], feed: Validity):
         seen: dict[tuple[str, int], Trade] = {}
-        holes: list[tuple[int, int]] = []
-        self.first_ns = self.last_ns = None
-        prev = None
         for recv_ns, msg in records:
-            if prev is not None and recv_ns - prev > gap_s * S:
-                holes.append((prev, recv_ns))
-            prev = recv_ns
-            self.first_ns = recv_ns if self.first_ns is None else self.first_ns
-            self.last_ns = recv_ns
             if msg is None or msg.get("type") not in ("update", "snapshot"):
                 continue
             for t in msg.get("data", ()):
@@ -252,25 +239,7 @@ class TradeIndex:
                     seen[key] = Trade(int(t["trade_id"]), t["symbol"], recv_ns, parse_ts_ns(t["timestamp"]),
                                       t["side"], t["price"], t["qty"], t.get("ord_type", ""))
         self.trades = sorted(seen.values(), key=lambda t: (t.symbol, t.ts_ns, t.trade_id))
-
-        by_sym: dict[str, list[Trade]] = {}
-        for t in self.trades:
-            by_sym.setdefault(t.symbol, []).append(t)
-        self.id_jumps = 0
-        self._holes: dict[str | None, list[tuple[int, int]]] = {None: holes}
-        for sym, ts in by_sym.items():
-            h = []
-            by_id = sorted(ts, key=lambda t: t.trade_id)
-            for a, b in zip(by_id, by_id[1:]):
-                if b.trade_id - a.trade_id > 1:
-                    self.id_jumps += 1
-                    h.append((min(a.ts_ns, b.ts_ns), max(a.ts_ns, b.ts_ns)))
-            self._holes[sym] = h
-        self.recv_holes = len(holes)
-        self._merged = {sym: self._merge(self._holes[None] + h, pad_ns) for sym, h in self._holes.items() if sym}
-        self._merged_default = self._merge(holes, pad_ns)
-        self.pad_ns = pad_ns
-
+        self.feed = feed
         self._index: dict[tuple, tuple[list[int], list[Trade]]] = {}
         for t in self.trades:  # already in ts order within a symbol
             k = (t.symbol, MAKER_SIDE[t.taker_side], t.price)
@@ -278,26 +247,15 @@ class TradeIndex:
             ts_list.append(t.ts_ns)
             tr.append(t)
 
-    @staticmethod
-    def _merge(holes, pad):
-        out = []
-        for a, b in sorted((a - pad, b + pad) for a, b in holes):
-            if out and a <= out[-1][1]:
-                out[-1][1] = max(out[-1][1], b)
-            else:
-                out.append([a, b])
-        return [tuple(x) for x in out]
-
     @classmethod
-    def from_files(cls, paths: Iterable[Path], gap_s: float = GAP_S, pad_ns: int = S) -> "TradeIndex":
-        return cls(read_public(paths), gap_s, pad_ns)
+    def from_files(cls, paths: Iterable[Path], feed: Validity | None = None, gap_s: float = GAP_S) -> "TradeIndex":
+        paths = list(paths)
+        if feed is None:
+            feed = Validity.from_files(public_files=paths, gap_ns=int(gap_s * S))
+        return cls(read_public(paths), feed)
 
     def healthy(self, symbol: str, ts_ns: int) -> bool:
-        if self.first_ns is None or not (self.first_ns + self.pad_ns <= ts_ns <= self.last_ns - self.pad_ns):
-            return False
-        holes = self._merged.get(symbol, self._merged_default)
-        i = bisect.bisect_right(holes, (ts_ns, float("inf"))) - 1
-        return not (i >= 0 and holes[i][0] <= ts_ns <= holes[i][1])
+        return self.feed.covers(TRADES, symbol, ts_ns)
 
     def candidates(self, symbol: str, side: str, price: Decimal, ts_ns: int, window_ns: int) -> list[Trade]:
         """Unconsumed trades that hit `side` at `price` within the window, closest first."""
@@ -333,14 +291,16 @@ class EventLogBuilder:
     in time, not to whichever event happened to come first.
     """
 
-    def __init__(self, trades: TradeIndex, emit: Callable[[list], None], gap_s: float = GAP_S,
+    def __init__(self, trades: TradeIndex, emit: Callable[[list], None], validity: Validity,
                  match_window_ms: float = 100, reentry_age_ms: float = 100, refill_window_s: float = 60):
         self.trades = trades
         self.emit = emit
         self.window_ns = int(match_window_ms * 1e6)
         self.reentry_ns = int(reentry_age_ms * 1e6)
         self.refill_ns = int(refill_window_s * S)
-        self.tracker = IntervalTracker(gap_s, book_factory=EventL3Book, on_item=self._on_item)
+        self.validity = validity
+        self.meta: dict | None = None
+        self.books: dict[str, EventL3Book] = {}
         self.msg_id = -1
         self.event_id = 0
         self._deleted: dict[str, OrderedDict] = {}  # symbol -> order_id -> ts of its delete
@@ -350,12 +310,34 @@ class EventLogBuilder:
         self._waiting: dict[tuple, list[_Pending]] = {}  # (sym, side, price) -> unresolved reductions
         self._clock: int | None = None
 
-    def feed(self, recv_ns: int, kind: str, payload: dict) -> None:
+    def feed(self, rec: StreamRecord) -> None:
+        """One record of the L3 stream (RecordingReader order). Gap and truncation markers need no
+        handling here: the validity table already ends the intervals they break."""
         self.msg_id += 1
-        self.tracker.feed(recv_ns, kind, payload)
+        if rec.kind == KIND_META:
+            if self.meta is not None and (self.meta.get("pairs") != rec.payload.get("pairs")
+                                          or self.meta.get("depth") != rec.payload.get("depth")):
+                self.books.clear()
+            self.meta = rec.payload
+            return
+        msg = rec.payload
+        if rec.kind != KIND_MSG or msg.get("channel") != "level3" or msg.get("type") not in ("snapshot", "update"):
+            return
+        if self.meta is None:
+            raise ValueError("level3 message before any meta line; can't get pair precision")
+        pos = rec.pos
+        for item in msg["data"]:
+            sym = item["symbol"]
+            book = self.books.get(sym)
+            if book is None:
+                p = self.meta["pairs"][sym]
+                book = self.books[sym] = EventL3Book(PairInfo(sym, p["price_precision"], p["qty_precision"]),
+                                                     self.meta["depth"])
+            book.apply(msg["type"], item)
+            valid = self.validity.item_interval(L3, sym, pos) is not None
+            self._on_item(rec.recv_ns, msg["type"], item, book, valid)
 
     def finish(self) -> None:
-        self.tracker.finish()
         self._resolve(None)
 
     def _on_item(self, recv_ns: int, msg_type: str, item: dict, book: EventL3Book, valid: bool) -> None:
@@ -481,16 +463,9 @@ class EventLogBuilder:
     # -- trades table ----------------------------------------------------------
 
     def trade_rows(self) -> Iterator[list]:
-        """Every trade, with what it matched and whether L3 was valid when it was received."""
-        ivs: dict[str, list[tuple[int, int]]] = {}
-        for iv in self.tracker.intervals:
-            ivs.setdefault(iv.symbol, []).append((iv.start_ns, iv.end_ns))
-        for v in ivs.values():
-            v.sort()
+        """Every trade, with what it matched and whether the L3 book was valid at its exchange time."""
         for t in sorted(self.trades.trades, key=lambda t: (t.ts_ns, t.symbol, t.trade_id)):
-            v = ivs.get(t.symbol, [])
-            i = bisect.bisect_right(v, (t.recv_ns, float("inf"))) - 1
-            l3_valid = i >= 0 and v[i][0] <= t.recv_ns <= v[i][1]
+            l3_valid = self.validity.interval_at(L3, t.symbol, t.ts_ns) is not None
             yield [t.trade_id, t.symbol, t.recv_ns, t.ts_ns, t.taker_side, SIDE[MAKER_SIDE[t.taker_side]],
                    dec(t.price), dec(t.qty), t.ord_type, dec(t.matched), ";".join(map(str, t.event_ids)),
                    int(l3_valid)]

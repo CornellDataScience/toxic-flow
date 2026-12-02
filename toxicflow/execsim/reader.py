@@ -15,11 +15,13 @@ truncated tail, so the line loop is repeated here with the same parsing.
 
 import gzip
 import json
+import re
 import zlib
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 
 from toxicflow.conventions import GAP_NS
@@ -51,6 +53,11 @@ class StreamRecord:
     @property
     def is_meta(self) -> bool:
         return self.kind == KIND_META
+
+    @property
+    def pos(self) -> int:
+        """msg_pos(file, line_no): the record's global position (see msg_pos)."""
+        return msg_pos(self.file, self.line_no)
 
 
 def file_hour(path: Path, stream: str) -> datetime:
@@ -90,37 +97,18 @@ class RecordingReader:
         self.stats: Counter = Counter()
 
     def __iter__(self) -> Iterator[StreamRecord]:
-        seq = 0
-        last_recv: int | None = None
+        stamp = _Stamper(self)
         for path in self.files:
             line_no = 0
-            last_in_file = 0
             try:
                 with gzip.open(path, "rt", encoding="utf-8") as fh:
                     for line in fh:
                         rec = loads(line)
                         line_no += 1  # counts lines parsed, so a marker's line_no + 1 is the first bad line
                         kind = KIND_META if "meta" in rec else KIND_MSG
-                        recv_ns, payload = rec["recv_ns"], rec[kind]
-                        last_in_file = recv_ns
-                        if kind == KIND_MSG:
-                            if last_recv is not None and recv_ns - last_recv > self.gap_ns:
-                                self.stats[KIND_GAP] += 1
-                                info = {"gap_ns": recv_ns - last_recv, "prev_recv_ns": last_recv}
-                                yield StreamRecord(path, line_no, seq, recv_ns, KIND_GAP, info)
-                                seq += 1
-                            last_recv = recv_ns
-                            payload = self._filter(payload)
-                            if payload is None:
-                                continue
-                        self.stats[kind] += 1
-                        yield StreamRecord(path, line_no, seq, recv_ns, kind, payload)
-                        seq += 1
+                        yield from stamp.line(path, line_no, rec["recv_ns"], kind, rec[kind])
             except _CORRUPT_TAIL as exc:
-                self.stats[KIND_TRUNCATED] += 1
-                info = {"error": f"{type(exc).__name__}: {exc}", "lines_read": line_no}
-                yield StreamRecord(path, line_no + 1, seq, last_in_file, KIND_TRUNCATED, info)
-                seq += 1
+                yield stamp.truncated(path, line_no, f"{type(exc).__name__}: {exc}")
 
     def _filter(self, payload: dict) -> dict | None:
         """Keep only configured symbols' items; None if a data message had items but none match."""
@@ -131,6 +119,81 @@ class RecordingReader:
         if data and not kept:
             return None
         return payload if len(kept) == len(data) else {**payload, "data": kept}
+
+
+class _Stamper:
+    """Turns parsed lines into StreamRecords: seq numbers, gap markers and the symbol filter.
+    Shared by RecordingReader and records_from() so in-memory tapes behave exactly like files."""
+
+    def __init__(self, reader: "RecordingReader"):
+        self.reader = reader
+        self.seq = 0
+        self.last_recv: int | None = None
+        self.last_in_file: dict[Path, int] = {}
+
+    def _next(self, *args) -> StreamRecord:
+        rec = StreamRecord(*args[:2], self.seq, *args[2:])
+        self.seq += 1
+        return rec
+
+    def line(self, path: Path, line_no: int, recv_ns: int, kind: str, payload: dict) -> Iterator[StreamRecord]:
+        r = self.reader
+        self.last_in_file[path] = recv_ns
+        if kind == KIND_MSG:
+            if self.last_recv is not None and recv_ns - self.last_recv > r.gap_ns:
+                r.stats[KIND_GAP] += 1
+                info = {"gap_ns": recv_ns - self.last_recv, "prev_recv_ns": self.last_recv}
+                yield self._next(path, line_no, recv_ns, KIND_GAP, info)
+            self.last_recv = recv_ns
+            payload = r._filter(payload)
+            if payload is None:
+                return
+        r.stats[kind] += 1
+        yield self._next(path, line_no, recv_ns, kind, payload)
+
+    def truncated(self, path: Path, lines_read: int, error: str) -> StreamRecord:
+        self.reader.stats[KIND_TRUNCATED] += 1
+        info = {"error": error, "lines_read": lines_read}
+        return self._next(path, lines_read + 1, self.last_in_file.get(path, 0), KIND_TRUNCATED, info)
+
+
+SYNTHETIC_FILE = Path("synthetic_1970-01-01T00.jsonl.gz")
+
+
+def records_from(lines: Iterable[tuple[int, str, dict]], file: Path = SYNTHETIC_FILE,
+                 symbols: Iterable[str] | None = None, gap_ns: int = DEFAULT_GAP_NS) -> Iterator[StreamRecord]:
+    """StreamRecords for in-memory (recv_ns, "meta" | "msg", payload) lines, exactly as RecordingReader
+    would yield them from one file holding those lines (gap markers, seq, symbol filter)."""
+    stamp = _Stamper(RecordingReader(files=[], symbols=symbols, gap_ns=gap_ns))
+    for line_no, (recv_ns, kind, payload) in enumerate(lines, 1):
+        yield from stamp.line(Path(file), line_no, recv_ns, kind, payload)
+
+
+_HOUR = re.compile(r"_(\d{4}-\d{2}-\d{2}T\d{2})\.jsonl(?:\.gz)?$")
+POS_PER_FILE = 10**9  # message positions: file hour * POS_PER_FILE + line number
+
+
+@lru_cache(maxsize=4096)
+def _file_base(name: str) -> int:
+    m = _HOUR.search(name)
+    if m is None:
+        raise ValueError(f"cannot derive a message position from {name}: expected *_YYYY-MM-DDTHH.jsonl.gz")
+    hour = int(datetime.strptime(m.group(1), "%Y-%m-%dT%H").replace(tzinfo=timezone.utc).timestamp()) // 3600
+    return hour * POS_PER_FILE
+
+
+def msg_pos(file: Path | str, line_no: int) -> int:
+    """Global, order-preserving identity of a recorded line: (hours since the epoch of the file's
+    hour) * 10**9 + line number. Independent of which files a run reads, so positions written by
+    one stage can be looked up by another. Recordings are hourly, so positions of one stream
+    increase in reading order."""
+    if not 0 <= line_no < POS_PER_FILE:
+        raise ValueError(f"line number {line_no} out of range")
+    return _file_base(Path(file).name) + line_no
+
+
+def record_pos(rec: StreamRecord) -> int:
+    return msg_pos(rec.file, rec.line_no)
 
 
 def book_items(record: StreamRecord, channel: str = "level3") -> Iterator[tuple[str, dict]]:

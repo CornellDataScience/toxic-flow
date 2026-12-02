@@ -57,6 +57,28 @@ def test_partial_fill_keeps_queue_position(bq):
     assert bq.queue_ahead("bid", "100.0", 20, "A") == D(0)
 
 
+def test_snapshot_message_inside_an_interval_replaces_the_book():
+    """A continuous resync (D4) puts a snapshot message inside a valid interval: the book is replaced by
+    it, never merged with it, in the one-pass build and in checkpoint replays alike."""
+    rows = [
+        (10, "A", "bid", "100.0", 5, "snapshot"), (10, "B", "bid", "100.0", 3, "snapshot"),
+        (10, "X", "ask", "101.0", 4, "snapshot"),
+        (20, "C", "bid", "100.0", 1, "add"),
+        (30, "B", "bid", "100.0", 3, "snapshot"), (30, "C", "bid", "100.0", 1, "snapshot"),
+        (30, "X", "ask", "101.0", 4, "snapshot"),
+        (40, "D", "bid", "100.0", 2, "add"),
+    ]
+    ev = make_events(rows)
+    ev["msg_id"] = [0, 0, 0, 1, 2, 2, 2, 3]
+    for every in (1, 500):
+        bq = BookQuery.load(ev, pair=PAIR, checkpoint_every=every)
+        assert bq.queue_at("bid", "100.0", 20) == [("A", D(5)), ("B", D(3)), ("C", D(1))]
+        assert bq.queue_at("bid", "100.0", 30) == [("B", D(3)), ("C", D(1))]  # A is gone, not kept
+        assert bq.queue_at("bid", "100.0", 40) == [("B", D(3)), ("C", D(1)), ("D", D(2))]
+        steps = [(s.ts, [o for o, _ in s.book.queue("bid", "100.0")]) for s in bq.iter_book(10, 40)]
+        assert steps[-2:] == [(30, ["B", "C"]), (40, ["B", "C", "D"])]
+
+
 def test_cancel_ahead_shrinks_size_ahead(bq):
     assert bq.queue_ahead("bid", "100.0", 30, "B") == D(0)
     assert bq.queue_ahead("bid", "100.0", 30) == D(3)  # a new order would join behind B
@@ -325,20 +347,13 @@ def raw_messages(sample=frozenset()):
 
 @needs_data
 def test_real_every_checksum_matches(real):
-    # The recordings contain genuine feed desyncs (28 BTC/USD mismatches in the 12 h capture), so
-    # "zero failures" only held for the original 2.5-minute sample. What must hold is that the
-    # adapter's book and the validity module's book agree on every message: same failure count.
-    from toxicflow.kraken.intervals import IntervalTracker
-    from toxicflow.kraken.recorder import read_recording
-
+    # The recordings contain genuine feed desyncs (28 BTC/USD mismatches in the 12 h capture, the review's
+    # count), so "zero failures" only held for the original 2.5-minute sample. What must hold: every item
+    # the validity table trusts reproduces Kraken's checksum in the adapter's integer book (build_tables
+    # raises otherwise), and the failures counted are the validity module's.
     tables, _ = real
-    tracker = IntervalTracker()
-    for path in L3_FILES:
-        for rec in read_recording(path):
-            tracker.feed(*rec)
-    tracker.finish()
-    assert tables.stats["checksum_ok"] > 0
-    assert tables.stats["checksum_fail"] == tracker.stats[SYMBOL].checksum_fail
+    assert tables.stats["checksum_ok"] > 0 and tables.stats["events"] > 0
+    assert tables.stats["checksum_fail"] == 28
 
 
 @needs_data

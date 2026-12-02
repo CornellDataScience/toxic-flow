@@ -33,6 +33,7 @@ from toxicflow.execsim.results import DISCONTINUITY_KINDS
 from toxicflow.execsim.strategies import JoinBestStrategy
 from toxicflow.execsim.timeutil import MS, parse_rfc3339_ns
 from toxicflow.kraken.book import L3Book
+from toxicflow.validity import Validity
 
 D = Decimal
 QTYS = [D("0.1"), D("0.3"), D("0.5"), D("1"), D("2")]
@@ -104,8 +105,11 @@ def random_tape(seed, steps=300):
             ms = max(0, ms - 3)  # a timestamp regression
         r = rng.random()
         book = tape.sealer.book
-        if r < 0.025:  # resync while (usually) synced
-            tape.snapshot(ms, bids=book_orders(book, "bids"), asks=book_orders(book, "asks"), recv_ms=ms + recv_shift)
+        if r < 0.025:  # resync while (usually) synced; half the time an event was lost before it (D4: breaks)
+            bids = book_orders(book, "bids")
+            if r < 0.0125 and len(bids) > 1:
+                bids = bids[:-1]
+            tape.snapshot(ms, bids=bids, asks=book_orders(book, "asks"), recv_ms=ms + recv_shift)
             continue
         if r < 0.035:  # hourly rotation: the new file starts with updates, then a snapshot
             tape.new_file()
@@ -118,7 +122,10 @@ def random_tape(seed, steps=300):
         if r < 0.035 or corrupt and rng.random() < 0.7:
             book = tape.sealer.book
             ms += rng.choice([0, 1, 4])
-            tape.snapshot(ms, bids=book_orders(book, "bids"), asks=book_orders(book, "asks"), recv_ms=ms + recv_shift)
+            bids = book_orders(book, "bids")
+            if r < 0.03 and len(bids) > 1:  # most rotations lose an event during the resubscription
+                bids = bids[:-1]
+            tape.snapshot(ms, bids=bids, asks=book_orders(book, "asks"), recv_ms=ms + recv_shift)
     return tape, ms, rng
 
 
@@ -177,11 +184,14 @@ def replay_with_reference(seed, tmp_path, monkeypatch):
                 assert all(x >= y for x, y in zip(now[name], before[name]))  # I5: never decreases
         obs["cumulative"][o.order_id] = now
 
-    eng = HistoricalReplayEngine(cfg, [JoinBestStrategy(), SecondLevel()], schedule, on_reach=on_reach)
+    eng = HistoricalReplayEngine(cfg, [JoinBestStrategy(), SecondLevel()], schedule, on_reach=on_reach,
+                                 validity=Validity.from_files(files, symbols=cfg.symbols, gap_ns=cfg.gap_ns))
     expected, failed, parity = {"checksum_ok": 0, "checksum_fail": 0, "skipped_unsynced": 0}, set(), []
     last_ts = {"v": 0}
     for rec in RecordingReader(files=files, symbols=cfg.symbols, gap_ns=cfg.gap_ns):
-        if rec.kind == KIND_META:
+        # the engine keeps its book across a file rotation (the recorder's connection stays up), so the
+        # reference does too; it starts over only when the depth changes
+        if rec.kind == KIND_META and (state.get("ref") is None or state["ref"].depth != rec.payload["depth"]):
             state["ref"] = L3Book(BTC, rec.payload["depth"])
         state["seq"] = rec.seq
         eng.process_record(rec)
@@ -301,20 +311,22 @@ def outcome(eng, result):
 def test_batch_and_incremental_replay_agree(seed, tmp_path):
     files, cfg, schedule = random_setup(seed, tmp_path)
 
-    def fresh():
-        return HistoricalReplayEngine(cfg, [JoinBestStrategy(), SecondLevel()], schedule)
+    def fresh(validity=None):
+        return HistoricalReplayEngine(cfg, [JoinBestStrategy(), SecondLevel()], schedule, validity=validity)
+
+    table = Validity.from_files(files, symbols=cfg.symbols, gap_ns=cfg.gap_ns)  # what run() builds itself
 
     records = list(RecordingReader(files=files, symbols=cfg.symbols, gap_ns=cfg.gap_ns))
     by_run = fresh()
     outcomes = [outcome(by_run, by_run.run(files))]
     by_replay = fresh()
     outcomes.append(outcome(by_replay, by_replay.replay(iter(records))))
-    by_record = fresh()
+    by_record = fresh(table)
     for rec in records:
         by_record.process_record(rec)
     outcomes.append(outcome(by_record, by_record.finish()))
     # incremental with the finish deferred and called twice: finish is idempotent
-    by_parts = fresh()
+    by_parts = fresh(table)
     cut = len(records) // 3
     for chunk in (records[:cut], records[cut:]):
         for rec in chunk:

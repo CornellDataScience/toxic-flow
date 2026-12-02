@@ -24,9 +24,13 @@ Markout sign (D6)
     i.e. markout = side * (mid(t + h) - ref). `markout_sign()` is the one implementation.
 """
 
+import calendar
+import re
 import tomllib
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +40,42 @@ NS = 1
 US = 1_000
 MS = 1_000_000
 S = 1_000_000_000
+
+# --- exchange timestamps -------------------------------------------------------------------------------
+
+_RFC3339 = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})")
+
+
+@lru_cache(maxsize=1 << 16)
+def _epoch_seconds(prefix: str) -> int:
+    """'YYYY-MM-DDTHH:MM:SS' (UTC) -> seconds since the epoch; validates the calendar fields."""
+    return calendar.timegm(datetime.strptime(prefix, "%Y-%m-%dT%H:%M:%S").timetuple())
+
+
+def parse_ts_ns(ts: str) -> int:
+    """Kraken RFC 3339 timestamp ('2026-10-18T02:06:55.103101894Z') -> int ns since the epoch, exact.
+
+    The one parser for exchange time (D1). Floats cannot hold nine fractional digits, so parsing
+    is done on the digits. Raises ValueError on anything that is not RFC 3339 with at most nine
+    fractional digits."""
+    if isinstance(ts, str) and ts.endswith("Z") and len(ts) >= 20:  # the fast path: every Kraken stamp
+        frac = ts[20:-1]
+        if len(ts) == 20 or (ts[19] == "." and 0 < len(frac) <= 9 and frac.isascii() and frac.isdigit()):
+            try:
+                return _epoch_seconds(ts[:19]) * S + int(frac.ljust(9, "0") if frac else 0)
+            except ValueError:
+                pass  # fall through to the strict parser for the error message
+    m = _RFC3339.fullmatch(ts) if isinstance(ts, str) else None
+    if m is None:
+        raise ValueError(f"not an RFC 3339 timestamp with at most 9 fractional digits: {ts!r}")
+    year, month, day, hour, minute, second = (int(g) for g in m.groups()[:6])
+    datetime(year, month, day, hour, minute, second)  # validates the calendar fields
+    secs = calendar.timegm((year, month, day, hour, minute, second))
+    offset = m.group(8)
+    if offset != "Z":
+        sign = 1 if offset[0] == "+" else -1
+        secs -= sign * (int(offset[1:3]) * 3600 + int(offset[4:6]) * 60)
+    return secs * S + int((m.group(7) or "").ljust(9, "0"))
 
 # --- sides -----------------------------------------------------------------------------------------
 

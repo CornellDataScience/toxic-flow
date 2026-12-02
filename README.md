@@ -52,7 +52,18 @@ increase per key, so two people using the same key at the same moment can hit
 | `scripts/stream_l2_book.py` | no | Live L2 book + trades; prints top of book and checks every checksum |
 | `scripts/stream_l3_orders.py` | yes | Live L3 add/modify/delete events and a periodic book summary (`--events` for every event) |
 | `scripts/record.py` | L3 only | Collector: writes raw L2 + trades (+ L3) to `data/raw/`, rotating files hourly |
-| `scripts/validate_recording.py` | no | Replays recorded files offline; reports checksum failure rate, message counts, gaps/uptime |
+| `scripts/validate_recording.py` | no | Replays recorded files offline through `toxicflow.validity`; prints checksum failure rate, resyncs, gaps/uptime |
+| `scripts/valid_intervals.py` | no | Pipeline stage `validity`: writes `data/derived/validity/valid_intervals.parquet` + `coverage.json` (see below) |
+
+### Data validity
+
+`toxicflow/validity.py` is the only code that decides when recorded data can be trusted
+(DECISIONS.md D1 to D4). It writes one table of valid intervals per feed (`l3`, `l2`, `trades`) and
+symbol, in exchange time. An interval opens only at a checksum-valid snapshot. It ends at a checksum
+failure, a silence longer than `conventions.GAP_S`, a reconnect, a truncated file, exchange time
+going backwards, or a fresh snapshot that differs from the running book (D4). An hourly file
+rotation is seamless when its fresh snapshot equals the running book. The event log, `BookQuery`,
+the execsim replay and trade attribution all read this table; none of them decides validity itself.
 
 Typical first run:
 

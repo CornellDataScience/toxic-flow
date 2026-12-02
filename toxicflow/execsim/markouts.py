@@ -66,7 +66,7 @@ def view_mid(view: BookView) -> tuple[Decimal | None, str | None]:
 
 
 def sample_mids(cfg: SimConfig, times: Iterable[tuple[str, int]], files: Sequence[Path] | None = None,
-                records: Iterable[StreamRecord] | None = None) -> dict[tuple[str, int], MidSample]:
+                records: Iterable[StreamRecord] | None = None, validity=None) -> dict[tuple[str, int], MidSample]:
     """Mid at each (symbol, ts_ns), from `files` or an already-built record stream.
 
     Uses `cfg`'s symbols, gap_ns and tick settings; warmup and latency do not apply
@@ -77,7 +77,7 @@ def sample_mids(cfg: SimConfig, times: Iterable[tuple[str, int]], files: Sequenc
     wanted = sorted({(sym, int(ts)) for sym, ts in times})
     probe_cfg = dataclasses.replace(cfg, latency_ns=0, warmup_ns=0, view_depth=1, audit_invariants=False)
     reqs = [PlacementRequest(f"mid|{sym}|{ts}", sym, Side.BUY, ts) for sym, ts in wanted]
-    eng = HistoricalReplayEngine(probe_cfg, [_MidProbe()], reqs)
+    eng = HistoricalReplayEngine(probe_cfg, [_MidProbe()], reqs, validity=validity)
     result = eng.run(files) if files is not None else eng.replay(records)
     gate = {s.request.request_id: s.reason.value for s in result.skips if s.reason is not SkipReason.NO_TOUCH}
     out = {}

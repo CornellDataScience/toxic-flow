@@ -19,6 +19,7 @@ from toxicflow.execsim.models import EndReason, Evidence, EvidencePart, FillCand
 from toxicflow.execsim.orders import SimulatedOrder
 from toxicflow.execsim.strategies import ImproveQuoteStrategy, JoinBestStrategy, QuoteDeeperStrategy
 from toxicflow.execsim.trades import MatchTolerance, TradeIndex, attribute_trades, is_plausible_execution
+from toxicflow.validity import TRADES
 
 D = Decimal
 BUY, SELL = Side.BUY, Side.SELL
@@ -103,6 +104,11 @@ def basic_tape():
 # --- TradeIndex ------------------------------------------------------------------------------------------
 
 
+def feed_spans(idx):
+    """The valid trade-feed intervals (toxicflow.validity) behind idx.healthy()."""
+    return [(r.start_ns, r.end_ns) for r in idx.feed.intervals(TRADES, SYM).itertuples()]
+
+
 def test_trade_index_parses_observed_fields_only(tmp_path):
     pub = Public()
     pub.trade(at(10), "sell", "100.0", "0.4")
@@ -113,7 +119,7 @@ def test_trade_index_parses_observed_fields_only(tmp_path):
         SELL, "bids", D("100.0"), D("0.4"), 1000, at(10))
     assert (t2.taker_side, t2.maker_book_side) == (BUY, "asks")
     assert isinstance(t1.price, Decimal) and t1.ord_type == "limit"
-    assert idx.healthy(SYM, at(10)) and idx.segments == [(at(0), at(3_000))]
+    assert idx.healthy(SYM, at(10)) and feed_spans(idx) == [(at(0), at(3_000))]
     assert not idx.healthy(SYM, at(3_001))  # after the public stream's last record: unknowable
 
 
@@ -144,7 +150,7 @@ def test_receive_gap_breaks_coverage(tmp_path):
     pub.book(2_000)
     pub.book(3_000)
     idx = TradeIndex.from_files(pub.write(tmp_path), [SYM])
-    assert idx.segments == [(at(0), at(1_000)), (at(2_000), at(3_000))]
+    assert feed_spans(idx) == [(at(0), at(1_000)), (at(2_000), at(3_000))]
     assert idx.healthy(SYM, at(500)) and not idx.healthy(SYM, at(1_500)) and idx.healthy(SYM, at(2_500))
 
 
