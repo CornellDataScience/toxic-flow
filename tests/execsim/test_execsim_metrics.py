@@ -498,7 +498,7 @@ def test_evaluate_end_to_end_on_a_tape(tmp_path):
     schedule = [req(5), req(5, SELL), req(1_500), req(2_500)]
     strategies = [JoinBestStrategy(), ImproveQuoteStrategy(), QuoteDeeperStrategy()]
     from toxicflow.execsim.config import SimConfig
-    c = SimConfig(symbols=(SYM,), order_qty={SYM: "0.5"}, horizon_ns=1 * S, audit_invariants=True)
+    c = SimConfig(latency_ns=0, symbols=(SYM,), order_qty={SYM: "0.5"}, horizon_ns=1 * S, audit_invariants=True)
     result, rep = evaluate(c, strategies, schedule, files, markout_horizons_ns=(100 * MS, 1 * S, 2 * S))
     # 1.5 s: the window ends at 2.5 s, inside the data (last item 2.9 s); 2.5 s: it would end at 3.5 s.
     # improve_quote skips at 1.5 s (spread is one tick after A2), so common support is the two requests at 5 ms

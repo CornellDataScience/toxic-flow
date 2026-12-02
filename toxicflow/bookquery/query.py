@@ -41,6 +41,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from toxicflow.conventions import HORIZONS_NS
 from toxicflow.kraken.book import PairInfo
 
 from .book import BID, EVENT_CODES, Best, Book, PriceLike, side_code
@@ -348,7 +349,7 @@ class BookQuery:
         }, index=pd.Index(flat, name="t"))
 
     def mid_after(
-        self, t: TimesLike, horizons: Sequence[HorizonLike] = ("100ms", "1s", "10s")
+        self, t: TimesLike, horizons: Sequence[HorizonLike] = HORIZONS_NS
     ) -> dict[str, float] | pd.DataFrame:
         """Mid at t + h for each horizon, for markouts.
 

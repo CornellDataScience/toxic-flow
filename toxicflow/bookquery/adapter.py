@@ -29,6 +29,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from toxicflow.conventions import GAP_S
 from toxicflow.kraken.book import PairInfo
 from toxicflow.kraken.recorder import read_recording
 
@@ -73,7 +74,7 @@ def build_tables(
     public_paths: Iterable[Path | str] = (),
     *,
     symbol: str,
-    gap_s: float = 5.0,
+    gap_s: float = GAP_S,
 ) -> Tables:
     """Replay L3 (and optionally public trade) recordings into tables. Files are read in name (= time) order."""
     events: list[tuple] = []

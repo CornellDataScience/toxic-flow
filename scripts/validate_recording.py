@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # import toxicflow without pip install -e
 
+from toxicflow.conventions import GAP_S
 from toxicflow.kraken.book import L2Book, L3Book, PairInfo
 from toxicflow.kraken.recorder import read_recording
 
@@ -24,7 +25,7 @@ BOOK_TYPES = {"book": L2Book, "level3": L3Book}
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("files", nargs="+", type=Path)
-    parser.add_argument("--gap", type=float, default=5.0, help="report receive gaps longer than this (s)")
+    parser.add_argument("--gap", type=float, default=GAP_S, help="report receive gaps longer than this (s)")
     args = parser.parse_args()
 
     books: dict[tuple[str, str], L2Book | L3Book] = {}

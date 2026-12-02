@@ -10,8 +10,7 @@ import re
 from datetime import datetime, timezone
 from decimal import Decimal
 
-S = 1_000_000_000
-MS = 1_000_000
+from toxicflow.conventions import MS, S, tick_size
 
 _RFC3339 = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})")
 
@@ -38,5 +37,5 @@ def format_ns(ns: int) -> str:
 
 
 def default_tick(price_precision: int) -> Decimal:
-    """10 ** -price_precision. The recorder does not store tick_size (G5, OQ-6), so this is the fallback."""
-    return Decimal(1).scaleb(-price_precision)
+    """10 ** -price_precision (conventions.tick_size). The recorder does not store tick_size (G5, OQ-6)."""
+    return tick_size(price_precision)

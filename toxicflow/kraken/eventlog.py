@@ -48,14 +48,15 @@ from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 
+from toxicflow.conventions import GAP_S, S, book_side, maker_sign_of_taker, side_name
+
 from .book import L3Book
 from .intervals import IntervalTracker
 from .ws import loads
 
-S = 1_000_000_000
 ZERO = Decimal(0)
-SIDE = {"bids": "bid", "asks": "ask"}
-MAKER_SIDE = {"buy": "asks", "sell": "bids"}  # taker side -> book side it trades against
+SIDE = {name: side_name(name) for name in ("bids", "asks")}
+MAKER_SIDE = {t: book_side(maker_sign_of_taker(t)) for t in ("buy", "sell")}  # taker -> book side it hits
 
 EVENT_COLUMNS = [
     "event_id", "msg_id", "symbol", "recv_ns", "item_ts_ns", "event_ts_ns", "side", "event_type",
@@ -232,7 +233,7 @@ class TradeIndex:
     by `pad_ns` because receive time and exchange time differ slightly.
     """
 
-    def __init__(self, records: Iterable[tuple[int, dict | None]], gap_s: float = 5.0, pad_ns: int = S):
+    def __init__(self, records: Iterable[tuple[int, dict | None]], gap_s: float = GAP_S, pad_ns: int = S):
         seen: dict[tuple[str, int], Trade] = {}
         holes: list[tuple[int, int]] = []
         self.first_ns = self.last_ns = None
@@ -288,7 +289,7 @@ class TradeIndex:
         return [tuple(x) for x in out]
 
     @classmethod
-    def from_files(cls, paths: Iterable[Path], gap_s: float = 5.0, pad_ns: int = S) -> "TradeIndex":
+    def from_files(cls, paths: Iterable[Path], gap_s: float = GAP_S, pad_ns: int = S) -> "TradeIndex":
         return cls(read_public(paths), gap_s, pad_ns)
 
     def healthy(self, symbol: str, ts_ns: int) -> bool:
@@ -332,7 +333,7 @@ class EventLogBuilder:
     in time, not to whichever event happened to come first.
     """
 
-    def __init__(self, trades: TradeIndex, emit: Callable[[list], None], gap_s: float = 5.0,
+    def __init__(self, trades: TradeIndex, emit: Callable[[list], None], gap_s: float = GAP_S,
                  match_window_ms: float = 100, reentry_age_ms: float = 100, refill_window_s: float = 60):
         self.trades = trades
         self.emit = emit

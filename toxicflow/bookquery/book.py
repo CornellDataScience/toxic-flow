@@ -26,17 +26,16 @@ from itertools import islice
 
 from sortedcontainers import SortedDict
 
+from toxicflow.conventions import ASK, BID, SIDE_NAME, side_sign
 from toxicflow.kraken.book import PairInfo
 from toxicflow.kraken.checksum import crc32
 
 from .units import decimal_to_ticks, ticks_to_decimal
 
-BID, ASK = 0, 1
 SNAPSHOT, ADD, MODIFY, DELETE = 0, 1, 2, 3
 
-SIDE_CODES = {"bid": BID, "bids": BID, "buy": BID, "b": BID, "ask": ASK, "asks": ASK, "sell": ASK, "s": ASK, "a": ASK}
 EVENT_CODES = {"snapshot": SNAPSHOT, "add": ADD, "modify": MODIFY, "delete": DELETE}
-SIDE_NAMES = ("bid", "ask")
+SIDE_NAMES = SIDE_NAME  # conventions: {+1: "bid", -1: "ask"}
 
 CHECKSUM_LEVELS = 10
 
@@ -45,14 +44,8 @@ Level = dict[Hashable, int]  # order_id -> lots, front of queue first
 
 
 def side_code(side: str | int) -> int:
-    if isinstance(side, int):
-        if side not in (BID, ASK):
-            raise ValueError(f"bad side {side!r}")
-        return side
-    try:
-        return SIDE_CODES[side.lower()]
-    except KeyError:
-        raise ValueError(f"bad side {side!r}; use 'bid'/'ask' (or 'buy'/'sell')") from None
+    """Any side encoding -> conventions.BID (+1) / ASK (-1)."""
+    return side_sign(side)
 
 
 def _neg(price: int) -> int:

@@ -41,6 +41,8 @@ sys.path.insert(0, str(REPO))  # import toxicflow without pip install -e
 
 from toxicflow.execsim.config import SimConfig  # noqa: E402
 from toxicflow.execsim.execution import CROSS_RULES, POLICY_NAMES, REPORTING_CROSS_RULE  # noqa: E402
+from toxicflow.conventions import LATENCY_NS  # noqa: E402
+from toxicflow.provenance import write_provenance  # noqa: E402
 from toxicflow.execsim.markouts import DEFAULT_MARKOUT_HORIZONS_NS  # noqa: E402
 from toxicflow.execsim.metrics import evaluate, format_report  # noqa: E402
 from toxicflow.execsim.models import Side  # noqa: E402
@@ -78,7 +80,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--end", default=None, help="end of the schedule, exclusive; default: end of the last file's hour")
     ap.add_argument("--sides", nargs="+", choices=("buy", "sell"), default=["buy", "sell"])
     ap.add_argument("--horizon-s", type=float, default=10.0, help="holding horizon before the order is canceled")
-    ap.add_argument("--latency-ms", type=float, default=0.0, help="decision to insertion delay")
+    ap.add_argument("--latency-ms", type=float, default=LATENCY_NS / MS, help="decision to insertion delay")
     ap.add_argument("--warmup-s", type=float, default=0.0, help="synced time required before deciding")
     ap.add_argument("--gap-s", type=float, default=DEFAULT_GAP_NS / S, help="receive gap that censors")
     ap.add_argument("--tick", nargs="*", default=[], metavar="SYMBOL=TICK",
@@ -231,7 +233,9 @@ def main(argv=None) -> Path:
                     "argv": [str(a) for a in (sys.argv[1:] if argv is None else argv)]},
     })
 
-    shown = tuple(d for d in markouts if d in (S, 5 * S, 10 * S)) or markouts
+    write_provenance(writer.run_dir, {"sim": config, "run": run, "schedule": sched}, [*l3, *(trade_files or ())],
+                     stage="run_simulation")
+    shown = markouts
     label = ("L3 + trade prints" if evidence == "trades" else
              "L3-ONLY: no trade recordings were used, so no fill here is trade-confirmed")
     print(f"run {run_id}\nevidence: {label}\ninputs: {', '.join(p.name for p in l3)}"

@@ -8,6 +8,8 @@ its own seed.
 from dataclasses import dataclass, field
 from decimal import Decimal
 
+from toxicflow.conventions import LATENCY_NS
+
 from .queue_tracker import INCREASE_POLICIES
 from .reader import DEFAULT_GAP_NS
 
@@ -29,7 +31,7 @@ class SimConfig:
     symbols: tuple[str, ...]
     order_qty: dict[str, Decimal]  # fixed size per symbol, identical for all strategies (D2)
     horizon_ns: int  # cancellation horizon, shared by all strategies
-    latency_ns: int = 0  # decision -> insertion delay (S6)
+    latency_ns: int = LATENCY_NS  # decision -> insertion delay (S6); D7 default 100 ms
     tick_size: dict[str, Decimal] = field(default_factory=dict)  # override; default 10**-price_precision
     gap_ns: int = DEFAULT_GAP_NS  # receive gap that censors (same default as validate_recording)
     warmup_ns: int = 0  # synced time required after each (re)sync before deciding

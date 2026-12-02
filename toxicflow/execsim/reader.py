@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from toxicflow.conventions import GAP_NS
 from toxicflow.kraken.config import DATA_DIR
 from toxicflow.kraken.ws import loads
 
@@ -30,7 +31,7 @@ KIND_MSG = "msg"
 KIND_GAP = "gap"
 KIND_TRUNCATED = "truncated"
 
-DEFAULT_GAP_NS = 5_000_000_000  # same default as scripts/validate_recording.py
+DEFAULT_GAP_NS = GAP_NS  # conventions: the one gap threshold
 
 _SUFFIX = ".jsonl.gz"
 # A killed writer leaves a short gzip member, a partial line, or (when restarted

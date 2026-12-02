@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum, IntEnum
 
+from toxicflow.conventions import book_side, side_sign
+
 
 class Side(str, Enum):
     BUY = "buy"
@@ -15,11 +17,12 @@ class Side(str, Enum):
 
     @property
     def book_side(self) -> str:
-        return "bids" if self is Side.BUY else "asks"
+        return book_side(self.value)
 
     @property
     def sign(self) -> int:
-        return 1 if self is Side.BUY else -1
+        """+1 buy (bid), -1 sell (ask): conventions.side_sign."""
+        return side_sign(self.value)
 
     def better(self, a: Decimal, b: Decimal) -> bool:
         """True if price `a` has priority over price `b` on this side (higher bid, lower ask)."""

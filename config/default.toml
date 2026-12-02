@@ -1,0 +1,32 @@
+# Project-wide parameters (loaded by toxicflow/conventions.py). See DECISIONS.md for why each
+# value is what it is. Override with conventions.load_config("path/to/other.toml").
+
+symbols = ["BTC/USD", "ETH/USD"]                     # D16
+
+[time]
+gap_s = 5.0                                          # silence (by receive time) that breaks validity
+
+[markout]
+# D15: horizon grid
+horizons_ms = [10, 50, 100, 250, 500, 1000, 2000, 5000, 10000, 30000, 60000]
+fee_bps = 0.0                                        # D12: maker fee, positive = cost
+
+[sim]
+latency_ms = 100                                     # D7: headline order-entry latency
+latency_sweep_ms = [0, 50, 100, 250]                 # D7: sensitivity runs
+placement_mean_s = 2.0                               # D8: Poisson mean gap per side per symbol
+placement_seed = 20261018                            # D8
+timeout_s = 60                                       # D9
+exposure_horizons_s = [10, 30, 60, 300]              # interval-exposure audit (scripts/phase0_audit.py)
+
+[sim.order_qty]                                      # D9: 0.001 BTC and the same USD notional of ETH
+"BTC/USD" = "0.001"
+"ETH/USD" = "0.0337"                                 # 0.001 * 81,550 / 2,422 (capture-average mids)
+
+[toxic]
+horizon_ms = 1000                                    # D13: headline horizon for the toxic share
+
+[bootstrap]                                          # D14
+block_s = 300
+n_boot = 1000
+seed = 7

@@ -31,7 +31,7 @@ _spec.loader.exec_module(cli)
 
 def run_cli(l3, out, *extra, start_ms=5, end_ms=6500, capsys=None):
     argv = [*map(str, l3), "--symbols", SYM, "--qty", "0.5", "--interval-s", "2", "--horizon-s", "1",
-            "--start", format_ns(at(start_ms)), "--end", format_ns(at(end_ms)), "--out", str(out), *extra]
+            "--latency-ms", "0", "--start", format_ns(at(start_ms)), "--end", format_ns(at(end_ms)), "--out", str(out), *extra]
     run_dir = cli.main(argv)
     text = capsys.readouterr().out if capsys else None
     return run_dir, text
@@ -62,7 +62,9 @@ def trade_public():
 def test_run_writes_every_file_with_linked_rows(tmp_path, capsys):
     l3 = three_order_tape().write(tmp_path / "raw")
     run_dir, text = run_cli(l3, tmp_path / "sim", capsys=capsys)
-    assert sorted(p.name for p in run_dir.iterdir()) == sorted([*DATA_FILES, "manifest.json"])
+    assert sorted(p.name for p in run_dir.iterdir()) == sorted([*DATA_FILES, "manifest.json", "provenance.json"])
+    prov = json.loads((run_dir / "provenance.json").read_text())
+    assert prov["stage"] == "run_simulation" and prov["code"]["commit"] and len(prov["inputs"]) == len(l3)
     man, orders, fills = manifest(run_dir), rows(run_dir, "orders.jsonl"), rows(run_dir, "fills.jsonl")
     schedule, quality = rows(run_dir, "schedule.jsonl"), rows(run_dir, "quality.jsonl")
 

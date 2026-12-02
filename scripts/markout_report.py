@@ -50,6 +50,9 @@ from toxicflow.execsim.schedule import PlacementSchedule  # noqa: E402
 from toxicflow.execsim.strategies import ImproveQuoteStrategy, JoinBestStrategy, QuoteDeeperStrategy  # noqa: E402
 from toxicflow.execsim.timeutil import MS, S, format_ns, parse_rfc3339_ns  # noqa: E402
 from toxicflow.execsim.trades import TradeIndex  # noqa: E402
+from toxicflow.conventions import HORIZONS_NS, LATENCY_NS  # noqa: E402
+from toxicflow.execsim.results import config_dict  # noqa: E402
+from toxicflow.provenance import write_provenance  # noqa: E402
 from toxicflow.kraken.config import DATA_DIR  # noqa: E402
 
 STRATEGIES = {"join_best": JoinBestStrategy, "improve_quote": ImproveQuoteStrategy, "quote_deeper": QuoteDeeperStrategy}
@@ -71,10 +74,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--start", default=None, help="first request (RFC 3339); default: hour of the first file")
     ap.add_argument("--end", default=None, help="end of the schedule; default: end of the last file's hour")
     ap.add_argument("--horizon-s", type=float, default=10.0, help="how long an order rests before it is canceled")
-    ap.add_argument("--latency-ms", type=float, default=0.0)
-    ap.add_argument("--min-ms", type=float, default=10.0, help="first markout horizon")
-    ap.add_argument("--max-s", type=float, default=10.0, help="last markout horizon")
-    ap.add_argument("--per-decade", type=int, default=6, help="markout horizons per factor of 10")
+    ap.add_argument("--latency-ms", type=float, default=LATENCY_NS / MS)
     ap.add_argument("--split-s", nargs="+", type=float, default=[0.01, 0.1, 1.0, 10.0],
                     help="horizons in the PnL split table (snapped to the nearest grid point)")
     ap.add_argument("--conc-s", nargs="+", type=float, default=[1.0, 10.0], help="concentration horizons")
@@ -119,7 +119,7 @@ def main(argv=None) -> Path:
         (file_hour(l3[-1], "l3") + timedelta(hours=1)).timestamp()) * S
     schedule = PlacementSchedule.regular(symbols, start, end, int(args.interval_s * S), (Side.BUY, Side.SELL))
     strategy = STRATEGIES[args.strategy]()
-    grid = mc.log_horizons(int(args.min_ms * MS), int(args.max_s * S), args.per_decade)
+    grid = HORIZONS_NS  # conventions (D15)
     evidence = "trades" if trade_files else "l3_only"
 
     print(f"replaying {len(l3)} file(s), {len(schedule)} placement requests, evidence={evidence}, "
@@ -204,6 +204,8 @@ def main(argv=None) -> Path:
         "All policies are in the CSV files next to this summary.",
     ])
     (out / "summary.md").write_text(summary)
+    write_provenance(out, {"args": vars(args), "sim": config_dict(cfg)}, [*l3, *trade_files],
+                     stage="markout_report")
     print(summary)
     print(f"\nwrote {out} in {time.perf_counter() - t0:.1f}s")
     return out

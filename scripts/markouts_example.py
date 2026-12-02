@@ -28,12 +28,12 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # import toxicflow without pip install -e
 
 from toxicflow.bookquery import BookQuery, build_tables
+from toxicflow.conventions import HORIZONS_NS, horizon_label, markout_sign, side_sign
 from toxicflow.bookquery.units import to_ns_array
 
-HORIZONS = ("100ms", "1s", "10s")
 
 
-def markouts(bq: BookQuery, fills: pd.DataFrame, horizons=HORIZONS) -> pd.DataFrame:
+def markouts(bq: BookQuery, fills: pd.DataFrame, horizons=HORIZONS_NS) -> pd.DataFrame:
     """fills: ts (ns), side ("bid" = passive buy, "ask" = passive sell), price (float).
 
     Returns one row per fill: markout per horizon in price units and in basis
@@ -41,12 +41,13 @@ def markouts(bq: BookQuery, fills: pd.DataFrame, horizons=HORIZONS) -> pd.DataFr
     """
     ts = to_ns_array(fills["ts"])
     mids = bq.mid_after(ts, horizons).reset_index(drop=True)
-    sign = np.where(fills["side"].str.lower().isin(["bid", "buy"]).to_numpy(), 1.0, -1.0)
+    sign = np.array([side_sign(s) for s in fills["side"]], dtype=float)
     price = fills["price"].to_numpy(dtype=float)
     out = pd.DataFrame({"ts": ts, "side": fills["side"].to_numpy(), "price": price, "mid": mids["mid"]})
     for h in horizons:
-        out[f"mo_{h}"] = sign * (mids[str(h)].to_numpy() - price)
-        out[f"mo_{h}_bps"] = out[f"mo_{h}"] / price * 1e4
+        lab = horizon_label(h)
+        out[f"mo_{lab}"] = markout_sign(sign, mids[str(h)].to_numpy(), price)
+        out[f"mo_{lab}_bps"] = out[f"mo_{lab}"] / price * 1e4
     return out
 
 
@@ -74,7 +75,7 @@ def main() -> None:
     mo = markouts(bq, fills)
     pd.set_option("display.width", 160)
     print(mo.head(10).to_string(index=False))
-    cols = [f"mo_{h}_bps" for h in HORIZONS]
+    cols = [f"mo_{horizon_label(h)}_bps" for h in HORIZONS_NS]
     print(f"\n{len(mo)} fills, {mo['mid'].notna().sum()} with a valid book at fill time")
     print("mean markout (bps) by passive side:")
     print(mo.groupby("side")[cols].agg(["mean", "count"]).round(3).to_string())

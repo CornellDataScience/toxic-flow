@@ -20,13 +20,14 @@ part and depends on the evidence mode and crossing rule named in the manifest an
 
 import hashlib
 import json
-import subprocess
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
+
+from toxicflow.provenance import file_info, git_state, jsonable, stable_hash  # noqa: F401  (re-exported)
 
 from .models import BookView, PlacementRequest, ReachEvent, SkipReason
 from .orders import SimulatedOrder
@@ -104,64 +105,9 @@ DATA_FILES = ("schedule.jsonl", "orders.jsonl", "fills.jsonl", "quality.jsonl")
 VOLATILE_MANIFEST_KEYS = ("runtime",)  # everything else in the manifest is reproducible
 
 
-def jsonable(v, strict: bool = True):
-    """Plain JSON values: Decimal -> fixed-point string (never a float), Enum -> value, Path -> str.
-    `strict` rejects floats, so a price or quantity can never lose precision on its way to a row."""
-    if isinstance(v, Decimal):
-        return format(v, "f")
-    if isinstance(v, Enum):
-        return v.value
-    if isinstance(v, Path):
-        return str(v)
-    if isinstance(v, dict):
-        return {str(jsonable(k, strict)): jsonable(x, strict) for k, x in v.items()}
-    if isinstance(v, (list, tuple, set, frozenset)):
-        return [jsonable(x, strict) for x in (sorted(v) if isinstance(v, (set, frozenset)) else v)]
-    if isinstance(v, float) and strict:
-        raise TypeError(f"float {v!r} in a result row: prices and quantities must stay Decimal")
-    return v
-
-
 def dumps_row(row: dict) -> str:
     """One JSONL line; key order is the row's own (fixed by the writer), so output is stable."""
     return json.dumps(jsonable(row), separators=(",", ":"), ensure_ascii=False)
-
-
-def stable_hash(obj) -> str:
-    """sha256 of the canonical JSON form (sorted keys), for configuration and run identity."""
-    text = json.dumps(jsonable(obj), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
-def file_info(path: Path) -> dict:
-    """Identity of an input recording: name, size and content hash (the path is informational)."""
-    path = Path(path)
-    digest = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(chunk)
-    return {"name": path.name, "path": str(path), "bytes": path.stat().st_size, "sha256": digest.hexdigest()}
-
-
-def git_state(repo: Path) -> dict:
-    """Commit and working-tree state of the code that produced a run. `dirty` True means the
-    results cannot be attributed to `commit` alone; None means git could not be asked."""
-    def git(*args):
-        try:
-            out = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        return out.stdout if out.returncode == 0 else None
-
-    commit, branch, status = git("rev-parse", "HEAD"), git("rev-parse", "--abbrev-ref", "HEAD"), git(
-        "status", "--porcelain")
-    changed = None if status is None else sorted(line[3:] for line in status.splitlines() if line.strip())
-    return {
-        "commit": commit.strip() if commit else None,
-        "branch": branch.strip() if branch else None,
-        "dirty": None if changed is None else bool(changed),
-        "changed_files": changed,
-    }
 
 
 def config_dict(cfg) -> dict:

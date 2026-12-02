@@ -25,13 +25,15 @@ from toxicflow.kraken.config import DATA_DIR
 L3_FILES = list_files(DATA_DIR / "raw", "l3")
 
 
+pytestmark = pytest.mark.realdata
+
 @pytest.mark.skipif(not L3_FILES, reason=f"no L3 recordings under {DATA_DIR / 'raw' / 'l3'}; run scripts/record.py")
 def test_engine_on_real_hour():
     path = min(L3_FILES, key=lambda p: p.stat().st_size)
     symbols = ("BTC/USD", "ETH/USD")
     start = int(file_hour(path, "l3").timestamp()) * S
     schedule = PlacementSchedule.regular(symbols, start, start + 3600 * S, 10 * S)
-    cfg = SimConfig(symbols=symbols, order_qty={s: "0.001" for s in symbols}, horizon_ns=10 * S,
+    cfg = SimConfig(latency_ns=0, symbols=symbols, order_qty={s: "0.001" for s in symbols}, horizon_ns=10 * S,
                     audit_invariants=True)
     eng = HistoricalReplayEngine(cfg, [JoinBestStrategy()], schedule)
     result = eng.run([path])
@@ -84,7 +86,7 @@ def test_all_strategies_on_real_hour():
     symbols = ("BTC/USD", "ETH/USD")
     start = int(file_hour(path, "l3").timestamp()) * S
     schedule = PlacementSchedule.regular(symbols, start, start + 3600 * S, 10 * S)
-    cfg = SimConfig(symbols=symbols, order_qty={s: "0.001" for s in symbols}, horizon_ns=10 * S,
+    cfg = SimConfig(latency_ns=0, symbols=symbols, order_qty={s: "0.001" for s in symbols}, horizon_ns=10 * S,
                     audit_invariants=True)
     strategies = [JoinBestStrategy(), ImproveQuoteStrategy(), QuoteDeeperStrategy()]
     result = HistoricalReplayEngine(cfg, strategies, schedule).run([path])
@@ -130,7 +132,7 @@ def test_metrics_on_real_hour():
     symbols = ("BTC/USD", "ETH/USD")
     start = int(file_hour(EVAL_FILE, "l3").timestamp()) * S
     schedule = PlacementSchedule.regular(symbols, start, start + 3600 * S, 10 * S)
-    cfg = SimConfig(symbols=symbols, order_qty={s: "0.001" for s in symbols}, horizon_ns=10 * S)
+    cfg = SimConfig(latency_ns=0, symbols=symbols, order_qty={s: "0.001" for s in symbols}, horizon_ns=10 * S)
     strategies = [JoinBestStrategy(), ImproveQuoteStrategy(), QuoteDeeperStrategy()]
     names = [s.name for s in strategies]
     result = HistoricalReplayEngine(cfg, strategies, schedule, on_reach=FillRecorder()).run([EVAL_FILE])
@@ -188,7 +190,7 @@ def test_trade_attribution_on_real_hour():
     symbols = ("BTC/USD", "ETH/USD")
     start = int(file_hour(EVAL_FILE, "l3").timestamp()) * S
     schedule = PlacementSchedule.regular(symbols, start, start + 3600 * S, 10 * S)
-    cfg = SimConfig(symbols=symbols, order_qty={s: "0.001" for s in symbols}, horizon_ns=10 * S)
+    cfg = SimConfig(latency_ns=0, symbols=symbols, order_qty={s: "0.001" for s in symbols}, horizon_ns=10 * S)
     names = ["join_best", "improve_quote", "quote_deeper"]
     index = TradeIndex.from_files([PUBLIC_FILE], symbols, gap_ns=cfg.gap_ns)
     att = attribute_trades(cfg, index, files=[EVAL_FILE])

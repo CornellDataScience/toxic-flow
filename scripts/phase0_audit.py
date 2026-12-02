@@ -29,6 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # import toxicflow without pip install -e
 
+from toxicflow.conventions import EXPOSURE_HORIZONS_S, GAP_S
 from toxicflow.execsim.reader import KIND_GAP, KIND_META, KIND_TRUNCATED, RecordingReader, book_items, list_files
 from toxicflow.execsim.sim_book import SimL3Book
 from toxicflow.execsim.timeutil import S
@@ -36,7 +37,7 @@ from toxicflow.execsim.timeutil import parse_rfc3339_ns as parse_ts_ns
 from toxicflow.kraken.book import PairInfo
 from toxicflow.kraken.config import DATA_DIR
 
-HORIZONS_S = (10, 30, 60, 300)
+HORIZONS_S = EXPOSURE_HORIZONS_S  # conventions
 
 
 def pct(values: list, p: float):
@@ -246,7 +247,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("files", nargs="*", type=Path, help="default: every file under data/raw/l3/")
     parser.add_argument("--symbol", dest="symbols", action="append", help="repeatable; default all")
-    parser.add_argument("--gap", type=float, default=5.0, help="receive gap that counts as a discontinuity (s)")
+    parser.add_argument("--gap", type=float, default=GAP_S, help="receive gap that counts as a discontinuity (s)")
     parser.add_argument("--list", action="store_true", help="also list every discontinuity time")
     args = parser.parse_args()
     files = sorted(args.files, key=lambda p: p.name) if args.files else list_files(DATA_DIR / "raw", "l3")

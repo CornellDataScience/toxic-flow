@@ -10,7 +10,7 @@ from toxicflow.execsim.models import BookView, LevelSummary, OrderIntent, Placem
 from toxicflow.execsim.schedule import PlacementSchedule
 from toxicflow.execsim.sim_book import SimL3Book
 from toxicflow.execsim.strategies import JoinBestStrategy
-from toxicflow.execsim.timeutil import S, default_tick, format_ns, parse_rfc3339_ns
+from toxicflow.execsim.timeutil import MS, S, default_tick, format_ns, parse_rfc3339_ns
 
 D = Decimal
 
@@ -51,7 +51,7 @@ def test_config_coerces_and_defaults():
     cfg = SimConfig(symbols=["BTC/USD"], order_qty={"BTC/USD": 0.001}, horizon_ns=10 * S, tick_size={"BTC/USD": "0.1"})
     assert cfg.symbols == ("BTC/USD",) and cfg.order_qty["BTC/USD"] == D("0.001")
     assert cfg.tick_size == {"BTC/USD": D("0.1")}
-    assert (cfg.latency_ns, cfg.gap_ns, cfg.increase_policy, cfg.view_depth) == (0, 5 * S, "keep", 10)
+    assert (cfg.latency_ns, cfg.gap_ns, cfg.increase_policy, cfg.view_depth) == (100 * MS, 5 * S, "keep", 10)  # D7: 100 ms default latency
 
 
 @pytest.mark.parametrize("kwargs", [

@@ -30,14 +30,6 @@ def fills_df(rows):
 # --- horizons -------------------------------------------------------------------------------------------
 
 
-def test_log_horizons_default_grid():
-    g = mc.log_horizons()
-    assert g[0] == 10 * MS and g[-1] == 10 * S and len(g) == 19
-    ratios = np.diff(np.log10(g))
-    assert np.allclose(ratios, 1 / 6, atol=1e-6)
-    assert mc.horizon_label(10 * MS) == "10ms" and mc.horizon_label(10 * S) == "10s"
-
-
 # --- naive fills ---------------------------------------------------------------------------------------------
 
 
@@ -194,6 +186,7 @@ L3_FILES = sorted((DATA_DIR / "raw" / "l3").glob("*/l3_*.jsonl.gz"))
 PUB_FILES = sorted((DATA_DIR / "raw" / "public").glob("*/public_*.jsonl.gz"))
 
 
+@pytest.mark.realdata
 @pytest.mark.skipif(not (L3_FILES and PUB_FILES), reason="needs L3 and public recordings under data/raw")
 def test_report_end_to_end(tmp_path):
     from scripts.markout_report import main

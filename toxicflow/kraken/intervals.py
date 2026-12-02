@@ -29,6 +29,8 @@ All times are local receive times (recv_ns).
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
+from toxicflow.conventions import GAP_S
+
 from .book import L3Book, PairInfo
 
 
@@ -80,7 +82,7 @@ class IntervalTracker:
     is True when the item's checksum passed, so the item lies inside a valid interval.
     """
 
-    def __init__(self, gap_s: float = 5.0, book_factory: Callable[..., L3Book] = L3Book,
+    def __init__(self, gap_s: float = GAP_S, book_factory: Callable[..., L3Book] = L3Book,
                  on_item: Callable[[int, str, dict, L3Book, bool], None] | None = None):
         self.gap_ns = int(gap_s * 1e9)
         self.book_factory = book_factory
@@ -229,7 +231,7 @@ class IntervalTracker:
             self._close(sym, end_ns, reason)
 
 
-def find_intervals(records: Iterable[tuple[int, str, dict]], gap_s: float = 5.0) -> IntervalTracker:
+def find_intervals(records: Iterable[tuple[int, str, dict]], gap_s: float = GAP_S) -> IntervalTracker:
     tracker = IntervalTracker(gap_s)
     for rec in records:
         tracker.feed(*rec)

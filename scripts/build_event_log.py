@@ -29,9 +29,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # import toxicflow without pip install -e
 
+from toxicflow.conventions import GAP_S
 from toxicflow.kraken.config import DATA_DIR
 from toxicflow.kraken.eventlog import EVENT_COLUMNS, TRADE_COLUMNS, EventLogBuilder, TradeIndex
 from toxicflow.kraken.recorder import read_recording
+from toxicflow.provenance import write_provenance
 from valid_intervals import write_csv as write_intervals_csv
 
 HOUR = re.compile(r"_(\d{4}-\d{2}-\d{2}T\d{2})\.jsonl\.gz$")
@@ -88,7 +90,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("files", nargs="*", type=Path, help="L3 .jsonl.gz files (default: all under data/raw/l3/)")
     parser.add_argument("--public", nargs="*", type=Path, help="public .jsonl.gz files with trades (default: matching hours)")
-    parser.add_argument("--gap", type=float, default=5.0, help="silence longer than this (s) breaks validity (default 5)")
+    parser.add_argument("--gap", type=float, default=GAP_S, help="silence longer than this (s) breaks validity (default: conventions.GAP_S)")
     parser.add_argument("--match-window-ms", type=float, default=100, help="max |trade ts - L3 event ts| (default 100)")
     parser.add_argument("--reentry-age-ms", type=float, default=100,
                         help="an add whose own timestamp is this much older than its message is a reentry (default 100)")
@@ -139,6 +141,7 @@ def main() -> None:
     intervals_path = args.out_dir / "l3_valid_intervals.csv"
     write_intervals_csv(intervals_path, sorted(builder.tracker.intervals, key=lambda iv: (iv.symbol, iv.start_ns)))
 
+    write_provenance(args.out_dir, {k: str(v) for k, v in vars(args).items()}, [*files, *public], stage="event_log_csv")
     summary(counts, fills_behind, builder, trades, trade_rows)
     print(f"\nwritten: {events_path} ({builder.event_id:,} rows), {trades_path} ({len(trade_rows):,} rows), {intervals_path}")
 

@@ -24,9 +24,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # import toxicflow without pip install -e
 
+from toxicflow.conventions import GAP_S
 from toxicflow.kraken.config import DATA_DIR
 from toxicflow.kraken.intervals import IntervalTracker
 from toxicflow.kraken.recorder import read_recording
+from toxicflow.provenance import write_provenance
 
 
 def utc(ns: int) -> str:
@@ -112,7 +114,7 @@ def print_summary(t: IntervalTracker, intervals, args) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("files", nargs="*", type=Path, help="L3 .jsonl.gz files (default: all under data/raw/l3/)")
-    parser.add_argument("--gap", type=float, default=5.0, help="silence longer than this (s) breaks validity (default 5)")
+    parser.add_argument("--gap", type=float, default=GAP_S, help="silence longer than this (s) breaks validity (default: conventions.GAP_S)")
     parser.add_argument("--min-duration", type=float, default=0.0, help="drop valid intervals shorter than this (s)")
     parser.add_argument("--csv", type=Path, default=DATA_DIR / "derived" / "l3_valid_intervals.csv", help="interval table output")
     parser.add_argument("--no-table", action="store_true", help="print only the summary")
@@ -134,6 +136,8 @@ def main() -> None:
     if not args.no_table:
         print_table(intervals)
     write_csv(args.csv, intervals)
+    write_provenance(args.csv.parent, {"gap_s": args.gap, "min_duration": args.min_duration}, args.files,
+                     stage="valid_intervals_csv")
     print_summary(tracker, intervals, args)
     print(f"\ninterval table written to {args.csv}")
 

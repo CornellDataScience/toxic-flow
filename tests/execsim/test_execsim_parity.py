@@ -12,6 +12,8 @@ from toxicflow.kraken.config import DATA_DIR
 L3_FILES = list_files(DATA_DIR / "raw", "l3")
 
 
+pytestmark = pytest.mark.realdata
+
 @pytest.mark.skipif(not L3_FILES, reason=f"no L3 recordings under {DATA_DIR / 'raw' / 'l3'}; run scripts/record.py")
 def test_replay_parity_with_l3book():
     path = min(L3_FILES, key=lambda p: p.stat().st_size)

@@ -12,10 +12,14 @@ archives the raw messages for replay.
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev]"     # re-run after pulling: dependencies change (numpy, pandas, pyarrow, ...)
 cp .env.example .env        # then paste the Kraken key + secret into .env
-pytest                      # offline unit tests (checksums, signing, book logic)
+pytest                      # offline unit tests, no data needed (~10 s)
+pytest --realdata           # plus the tests that replay data/raw/ (several minutes)
 ```
+
+If `pytest` fails to collect with `ModuleNotFoundError: numpy` (or pandas/pyarrow), the venv
+is out of date: run `pip install -e ".[dev]"` again.
 
 Scripts can be run directly (`python scripts/<name>.py`). They add the repo
 root to `sys.path`, so they don't depend on the editable install.

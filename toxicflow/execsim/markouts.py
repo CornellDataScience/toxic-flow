@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
+from toxicflow.conventions import HORIZONS_NS
+
 from .config import SimConfig
 from .models import BookView, PlacementRequest, Side, Skip, SkipReason
 from .reader import StreamRecord
@@ -33,7 +35,7 @@ from .replay import HistoricalReplayEngine
 from .timeutil import MS, S
 
 BPS = Decimal(10_000)
-DEFAULT_MARKOUT_HORIZONS_NS = (100 * MS, 1 * S, 5 * S, 10 * S, 60 * S)  # §11.5 set plus 5 s
+DEFAULT_MARKOUT_HORIZONS_NS = HORIZONS_NS  # conventions (D15)
 
 
 @dataclass(frozen=True, slots=True)

@@ -15,7 +15,7 @@ looks like it paid the spread. All three terms share the mid0 denominator, so th
 is exact (metrics.signed_markout_bps divides by the price instead; the two differ
 by about spread * spread, under 0.001 bps here).
 
-The curve is the mean adverse(d) on a log grid of d (10 ms to 10 s by default). With toxic flow
+The curve is the mean adverse(d) on the conventions horizon grid (D15). With toxic flow
 it slopes down: after we buy, the price falls. The horizontal line at -mean(spread) is the
 cushion the spread gives us; the breakeven horizon is where the curve crosses it, i.e. where the
 mean net markout reaches zero and the average fill starts losing money.
@@ -49,6 +49,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from toxicflow.conventions import FEE_BPS, horizon_label  # noqa: F401  (re-exported)
+
 from .config import SimConfig
 from .metrics import PLACED, EvaluationReport
 from .models import BookView, PlacementRequest, Side, Skip, SkipReason
@@ -58,22 +60,6 @@ from .trades import TradeIndex
 
 BPS = Decimal(10_000)
 QUEUE_AWARE, NAIVE = "queue_aware", "naive"
-
-
-def log_horizons(lo_ns: int = 10 * MS, hi_ns: int = 10 * S, per_decade: int = 6) -> tuple[int, ...]:
-    """Log-spaced horizons from lo to hi inclusive: 10 ms, 14.7 ms, 21.5 ms, ... 10 s by default."""
-    if not 0 < lo_ns < hi_ns:
-        raise ValueError(f"need 0 < lo < hi, got {lo_ns}, {hi_ns}")
-    n = round(math.log10(hi_ns / lo_ns) * per_decade)
-    return tuple(sorted({int(round(lo_ns * (hi_ns / lo_ns) ** (k / n))) for k in range(n + 1)}))
-
-
-def horizon_label(ns: int) -> str:
-    if ns >= S:
-        return f"{ns / S:g}s"
-    if ns >= MS:
-        return f"{ns / MS:.3g}ms"
-    return f"{ns / 1000:g}us"
 
 
 # --- fills -------------------------------------------------------------------------------------------------
@@ -365,7 +351,7 @@ def pnl_split(curve: pd.DataFrame, horizons: Sequence[int]) -> pd.DataFrame:
     """The PnL decomposition at selected horizons: spread + adverse selection + fee = net (bps,
     qty-weighted), the share of the spread that survives, and total PnL in quote currency."""
     t = curve[curve["horizon_ns"].isin(horizons)].copy()
-    t["fee_bps"] = 0.0  # maker fee/rebate: not modeled yet
+    t["fee_bps"] = FEE_BPS  # D12: maker fee, a config parameter (default 0)
     t["spread_kept"] = np.where(t["spread_bps"] > 0, t["net_bps"] / t["spread_bps"], np.nan)
     return t[["model", "horizon", "n_fills", "spread_bps", "adverse_bps", "fee_bps", "net_bps", "net_se",
               "spread_kept", "frac_losing", "pnl_usd"]].reset_index(drop=True)

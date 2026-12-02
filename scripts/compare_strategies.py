@@ -27,17 +27,17 @@ from toxicflow.execsim.metrics import comparison_rows, evaluate_modes, format_re
 from toxicflow.execsim.reader import file_hour, list_files  # noqa: E402
 from toxicflow.execsim.schedule import PlacementSchedule  # noqa: E402
 from toxicflow.execsim.strategies import ImproveQuoteStrategy, JoinBestStrategy, QuoteDeeperStrategy  # noqa: E402
-from toxicflow.execsim.timeutil import S  # noqa: E402
+from toxicflow.conventions import HORIZONS_NS, ORDER_QTY, SYMBOLS, TIMEOUT_NS, S  # noqa: E402
 from toxicflow.kraken.config import DATA_DIR  # noqa: E402
 
 
 def main() -> None:
     files = [Path(sys.argv[1])] if len(sys.argv) > 1 else [min(list_files(DATA_DIR / "raw", "l3"),
                                                                 key=lambda p: p.stat().st_size)]
-    symbols = ("BTC/USD", "ETH/USD")
+    symbols = SYMBOLS
     start = int(file_hour(files[0], "l3").timestamp()) * S
-    schedule = PlacementSchedule.regular(symbols, start, start + 3600 * S, 10 * S)  # fixed in advance (§11.4)
-    cfg = SimConfig(symbols=symbols, order_qty={s: "0.001" for s in symbols}, horizon_ns=10 * S)
+    schedule = PlacementSchedule.regular(symbols, start, start + 3600 * S, TIMEOUT_NS)  # fixed in advance (§11.4)
+    cfg = SimConfig(symbols=symbols, order_qty=dict(ORDER_QTY), horizon_ns=TIMEOUT_NS)
     strategies = [JoinBestStrategy(), ImproveQuoteStrategy(), QuoteDeeperStrategy()]
 
     hour = file_hour(files[0], "l3").strftime("%Y-%m-%dT%H")
@@ -46,7 +46,7 @@ def main() -> None:
     _, reports = evaluate_modes(cfg, strategies, schedule, files, trade_files=trade_files,
                                 cross_rule=REPORTING_CROSS_RULE)  # see scripts/run_simulation.py for saved runs
     for report in reports.values():
-        print(f"{files[0].name}\n{format_report(report, markout_horizons_ns=(S, 5 * S, 10 * S))}\n")
+        print(f"{files[0].name}\n{format_report(report, markout_horizons_ns=HORIZONS_NS)}\n")
     if trade_files is None:
         print(f"no trade recording at {public}: trade-aware evidence unavailable, L3-only bounds only\n")
     report = reports.get("trades", reports["l3_only"])
