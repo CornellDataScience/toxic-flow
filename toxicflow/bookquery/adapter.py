@@ -41,8 +41,12 @@ def read_events(symbol: str, eventlog_dir: Path | str = EVENTLOG_DIR) -> pd.Data
     """Valid event rows of one symbol, in stored order, with BookQuery's column names."""
     t = pq.read_table(Path(eventlog_dir) / "events.parquet", columns=_EVENT_COLUMNS,
                       filters=[("symbol", "==", symbol), ("valid", "==", True)])
-    df = t.to_pandas()
-    df = df.rename(columns={"exchange_ts_ns": "ts_exchange", "recv_ns": "ts_recv"})
+    return _events_frame(t.to_pandas())
+
+
+def _events_frame(df: pd.DataFrame) -> pd.DataFrame:
+    df = df[_EVENT_COLUMNS].rename(columns={"exchange_ts_ns": "ts_exchange", "recv_ns": "ts_recv"})
+    df = df.reset_index(drop=True)
     df["seq"] = np.arange(len(df), dtype=np.int64)
     return df
 
@@ -58,7 +62,10 @@ def read_trades(symbol: str, eventlog_dir: Path | str = EVENTLOG_DIR) -> pd.Data
 
 def read_intervals(symbol: str, validity_dir: Path | str = VALIDITY_DIR) -> pd.DataFrame:
     """The symbol's valid L3 intervals, inclusive, in both clocks."""
-    t = pq.read_table(Path(validity_dir) / TABLE_FILE).to_pandas()
+    return _intervals_frame(pq.read_table(Path(validity_dir) / TABLE_FILE).to_pandas(), symbol)
+
+
+def _intervals_frame(t: pd.DataFrame, symbol: str) -> pd.DataFrame:
     t = t[(t["feed"] == L3) & (t["symbol"] == symbol)].sort_values("start_ns")
     return pd.DataFrame({
         "symbol": t["symbol"], "start_exchange": t["start_ns"], "end_exchange": t["end_ns"],
@@ -75,6 +82,17 @@ def load(symbol: str, eventlog_dir: Path | str = EVENTLOG_DIR, validity_dir: Pat
     pair = PairInfo(symbol, int(p["price_precision"]), int(p["qty_precision"]))
     return BookQuery.load(read_events(symbol, eventlog_dir), read_trades(symbol, eventlog_dir),
                           read_intervals(symbol, validity_dir), pair=pair, symbol=None, depth=int(meta["depth"]), **kw)
+
+
+def from_tables(symbol: str, events, validity, meta: dict, **kw) -> BookQuery:
+    """BookQuery from an event log built in memory (kraken.eventlog.build(...)["events"], a pyarrow Table or
+    DataFrame) and a Validity object: the same rows and intervals load() reads from disk."""
+    ev = events.to_pandas() if hasattr(events, "to_pandas") else events
+    ev = ev[(ev["symbol"] == symbol) & ev["valid"]]
+    p = meta["pairs"][symbol]
+    pair = PairInfo(symbol, int(p["price_precision"]), int(p["qty_precision"]))
+    return BookQuery.load(_events_frame(ev), None, _intervals_frame(validity.table, symbol), pair=pair,
+                          depth=int(meta["depth"]), **kw)
 
 
 class Books(Mapping):

@@ -251,3 +251,15 @@ conservatively that still needs a team call.
   - With per-stage closures, a stage rebuilds exactly when code it runs changes.
 - To keep the event log's closure small, `decimal_to_ticks` moved from `bookquery.units` to
   `conventions`; `units` re-exports it. The event log no longer imports the BookQuery package.
+
+### D38: The headline queue-aware policy is `balanced` with trade evidence
+- **Decided:** simulated queue-aware fills are settled with `settle(order, "balanced", with_trades=True,
+  cross_rule="cross_fills")`.
+  - A reduction ahead of or at our order counts as a fill only with trade evidence: `TRADE_CONFIRMED`
+    (a print within the same µs) or `TRADE_PLAUSIBLE` (+1 µs, D29).
+  - `balanced` is execsim's middle policy: label-matched volume reaches us; volume with no trade
+    evidence is a cancel and does not.
+- **Why:** with trade evidence available on every symbol, the evidence-based policies are the
+  conservative choice. `optimistic` would count cancels as volume that reaches us, and `pessimistic`
+  would ignore plausible matches that the shadow validation (M6) confirms.
+- The `stop` rule under the same policy is a robustness variant (figure 11).

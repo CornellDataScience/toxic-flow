@@ -332,6 +332,16 @@ def test_mid_pre_is_the_state_just_before_the_message():
     np.testing.assert_allclose(bq.mid_pre(np.array([1, 3])), [100.5, 100.0])
 
 
+def test_quote_pre_and_quote_before_give_the_pre_fill_state():
+    """The states mid_pre / mid_before read, as ticks and sizes (-1 / NaN for an empty or unknown side)."""
+    bq = _two_messages_same_ts()
+    q = bq.quote_pre(np.array([1, 2, 0, 99]))
+    assert q["bid_ticks"].tolist() == [1000, -1, -1, -1] and q["ask_ticks"].tolist() == [1010, 1010, -1, -1]
+    assert q["bid_qty"].iloc[0] == 5 and np.isnan(q["bid_qty"].iloc[1]) and q["ask_qty"].iloc[1] == 4
+    b = bq.quote_before(np.array([20, 21]))
+    assert b["bid_ticks"].tolist() == [1000, 990] and b["ask_ticks"].tolist() == [1010, 1010]
+
+
 def test_microprice(bq):
     # t=20: bid 100.0 x (2 + 3), ask 101.0 x 4
     assert bq.microprice_at(20) == pytest.approx((100.0 * 4 + 101.0 * 5) / 9)

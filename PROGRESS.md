@@ -278,8 +278,9 @@ scratch copy, against the event log, whole capture):
 **Tests**
 - Fast suite passes.
 - Realdata parity: **passes for both symbols**. The first version placed a pair of orders every 0.5 s
-  with a 60 s horizon and took 5.5 h. It now places one per side every 2 s with a 10 s horizon. It
-  still checks every arrival and every fill, with at least 5,000 arrivals and 500 fills per symbol.
+  with a 60 s horizon and took 5.5 h. It now places one per side every 2 s with a 10 s horizon and
+  takes 11 min (2 passed, measured while the M7 simulator ran alongside). It still checks every
+  arrival and every fill, with at least 5,000 arrivals and 500 fills per symbol.
 
 **Open items**
 - Option (a), driving the engine from `events.parquet`, is not done (D34).
@@ -350,3 +351,102 @@ does not validate the matcher's µs + 1 window, which M3 checks against trade vo
 L2 estimators on synthetic tapes.
 
 **Open items:** none for the gate.
+
+## M7: simulator to spec
+
+**What changed**
+- `PlacementSchedule.poisson` (D8): a seeded Poisson stream per side per symbol, with mean gap 2 s and
+  seed 20261018. Each stream draws from its own generator, so adding a symbol or a side does not move
+  another stream's times. `regular` remains for tests.
+- `toxicflow/simulate.py` makes one replay per latency (D7: 0, 50, 100, 250 ms). Every placement joins
+  our side's best price after the latency (D9: fixed size, 60 s timeout). Each latency runs both modes
+  on the identical orders:
+  - **queue_aware**: the headline settles with policy `balanced`, trade evidence, and `cross_fills`
+    (D10, D35, D38). The `stop` bound is settled alongside: `stop_*` columns, and slices with
+    `rule="stop"`.
+  - **naive** (D11): the first print on our book side, at or through our price, in [arrival, end)
+    fills the whole order. It uses the same window as the queue-aware order.
+
+  Trade evidence comes from the one matcher (D29), run inline in stream order on every plausible
+  execution. These are the same labels as `events.parquet`.
+- `scripts/simulate.py` (stage `sim`) writes `data/sim/<run_id>/`. The run ID is
+  `poisson_20261018_2000ms`.
+  - `orders.parquet`: one row per order per mode per latency, with decision and arrival times, side,
+    price, size, queue ahead at arrival (qty and orders), outcome (`filled`, `partial`, `timeout`,
+    `rejected`, `censored`), first-fill and full-fill times, and the `stop` columns.
+  - `fill_slices.parquet`: time, qty, price, mechanism, evidence, aggressive trade IDs and size,
+    `cleared_level`, spread at the fill in ticks (from BookQuery), and the settlement rule.
+  - `summary.json` and `provenance.json`.
+
+  The latencies run in parallel processes.
+- **Invariants on every order of every run** (not sampled; `InvariantError` stops the run):
+  - queue ahead never increases and never goes negative (checked after every item, for every live
+    order);
+  - a fill happens only on a trade at or through our price, or a crossing at our price under
+    `cross_fills`;
+  - fill qty ≤ the trade volume that reached us, and settled qty is backed by trades;
+  - fill time ≥ arrival time;
+  - no fill outside a valid interval;
+  - the reach on every slice is the attributed reduction.
+- **Distribution checks** are written to the summary and asserted by the stage:
+  - fill probability by quintile of queue ahead at arrival must not rise significantly;
+  - naive fill rate ≥ queue-aware fill rate;
+  - determinism: the summary holds the content hash of both tables.
+- BookQuery gets `quote_pre(msg_pos)`, the quote just before a message (D5), and `quote_before(ts)`,
+  everything stamped strictly before `ts`, used for fills without an L3 message. Also `Books.from_tables`.
+  Test: `tests/test_bookquery.py`.
+
+**Results (12 h, both symbols, all latencies; 13,352 s wall)**
+
+The four latency runs ran in parallel. For the first 2 h they shared the machine with a failing older
+run, so 3 h 43 min overstates the stage's own time. The clean rerun (final section) gives the
+uncontended figure.
+
+| run | placements | queue-aware filled orders (full + partial) | queue-aware fill slices | queue-aware fill rate | naive fill rate | censoring (queue-aware) | rejection rate | headline vs `stop` differ |
+|---|---|---|---|---|---|---|---|---|
+| BTC/USD 0 ms | 43,036 | 24,549 + 770 | 62,896 | 58.8% | 85.5% | 14.3% | 0 | 53.0% |
+| BTC/USD 50 ms | 43,036 | 24,417 + 759 | 62,458 | 58.7% | 85.3% | 14.4% | 0.31% | 53.0% |
+| **BTC/USD 100 ms** | 43,036 | **24,294 + 754** | 62,064 | 58.5% | 85.2% | 14.4% | 0.58% | 53.1% |
+| BTC/USD 250 ms | 43,036 | 23,929 + 739 | 61,005 | 58.1% | 84.8% | 14.6% | 1.39% | 53.1% |
+| ETH/USD 0 ms | 43,282 | 31,005 + 1,032 | 38,169 | 74.0% | 75.5% | 3.5% | 0 | 85.9% |
+| ETH/USD 50 ms | 43,282 | 30,741 + 1,013 | 37,816 | 73.8% | 75.4% | 3.5% | 0.64% | 85.9% |
+| **ETH/USD 100 ms** | 43,282 | **30,455 + 997** | 37,435 | 73.7% | 75.2% | 3.6% | 1.34% | 85.9% |
+| ETH/USD 250 ms | 43,282 | 29,716 + 968 | 36,501 | 73.1% | 74.8% | 3.7% | 3.08% | 85.8% |
+
+- **Done-when met.** The 100 ms queue-aware run has 25,048 (BTC) and 31,452 (ETH) filled orders,
+  against the ≥ 10,000 required. Every invariant held on every order.
+  - At 100 ms: 375,113,532 queue-ahead checks, 85,454 orders, 227,275 slices checked.
+  - 114 of 86,432 requests were not placed because the book was unsynced at the decision time.
+- **Rejections** (post-only crossing at arrival) are 0 at 0 ms and grow with latency.
+- **Distribution checks pass for every run.** Fill rate by quintile of queue ahead at arrival, at
+  100 ms:
+  - BTC: 80.6% → 66.2% → 56.8% → 47.4% → 41.9%;
+  - ETH: 86.0% → 77.0% → 73.7% → 71.5% → 60.1%.
+
+  Naive ≥ queue-aware everywhere. Two independent runs of the stage produced byte-identical tables:
+  content hashes `orders 7f14d05a…` and `fill_slices f196daa4…`.
+- **How queue-aware volume fills at 100 ms** (shares of qty):
+
+  | | BTC/USD | ETH/USD |
+  |---|---|---|
+  | `level` (prints at our price, queue ahead gone) | 32.9% | 9.7% |
+  | `intercept` (a reduction at the touch at a worse price) | 23.2% | 7.2% |
+  | `cross_arrival` (an opposite-side order arriving through our price) | 43.9% | 83.1% |
+
+  Under `stop`, which ends at the first crossing, the shares are 58.7% `level` and 41.3% `intercept`
+  for BTC; 57.2% and 42.8% for ETH.
+- **The crossing rule matters.** `cross_fills` and `stop` settle 53% (BTC) and 86% (ETH) of
+  filled orders differently. On ETH most queue-aware volume comes from crossing arrivals, so the D10
+  rule is a first-order modeling choice. The report shows `stop` in the robustness panel.
+
+**Tests:** `tests/execsim/test_simulate.py` (6):
+- queue-aware and naive on the same orders: queue ahead at arrival, outcomes, first-fill times (naive
+  fills on the first print, queue-aware only after the queue ahead is gone), slice evidence, mechanism
+  and rule;
+- post-only rejection at arrival after the latency;
+- same inputs give the same tables;
+- the Poisson schedule is seeded and independent per stream;
+- the distribution checks flag a rise and a naive shortfall;
+- naive fill side, price and window bounds (ported from the deleted `markout_curve` naive tests).
+
+**Open items:** none.

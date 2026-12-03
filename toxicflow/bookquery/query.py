@@ -389,12 +389,8 @@ class BookQuery:
         nothing of that interval was applied before t."""
         arr = to_ns_array(t)
         flat = np.atleast_1d(arr).ravel()
-        _, jj, ok = self._locate(flat)
-        self._check(ok, flat)
-        idx = np.searchsorted(self._tob["ts"], flat, "left") - 1
-        good = ok & (idx >= 0)
-        ii = np.where(idx >= 0, idx, 0)
-        good &= self._tob["interval"][ii] == jj if len(ii) else good
+        self._check(self._locate(flat)[2], flat)
+        ii, good = self._before_rows(flat)
         mid = self._mid(ii, good)
         return float(mid[0]) if arr.ndim == 0 else mid.reshape(arr.shape)
 
@@ -403,18 +399,53 @@ class BookQuery:
         of the same valid interval). NaN when the message is not a valid message of this symbol or opens
         its interval (there is no pre-state)."""
         m = np.asarray(msg_id, dtype=np.int64)
-        flat = np.atleast_1d(m).ravel()
+        pp, good = self._pre_rows(np.atleast_1d(m).ravel())
+        mid = self._mid(pp, good)
+        return float(mid[0]) if m.ndim == 0 else mid.reshape(m.shape)
+
+    def _before_rows(self, flat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """(row, ok): the last state strictly before each time, inside the interval containing it."""
+        _, jj, ok = self._locate(flat)
+        idx = np.searchsorted(self._tob["ts"], flat, "left") - 1
+        good = ok & (idx >= 0)
+        ii = np.where(idx >= 0, idx, 0)
+        if len(ii) and len(self._tob["ts"]):
+            good &= self._tob["interval"][ii] == jj
+        return ii, good
+
+    def _pre_rows(self, flat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """(row, ok): the state just before each message (the previous message's row, same interval)."""
         tob_msg = self._tob["msg"]
+        if not len(tob_msg):
+            return np.zeros(len(flat), np.int64), np.zeros(len(flat), bool)
         k = np.searchsorted(tob_msg, flat, "left")  # this message's row (rows are in message order)
-        kk = np.minimum(k, max(len(tob_msg) - 1, 0))
-        known = (k < len(tob_msg)) & (tob_msg[kk] == flat) if len(tob_msg) else np.zeros(len(flat), bool)
+        kk = np.minimum(k, len(tob_msg) - 1)
+        known = (k < len(tob_msg)) & (tob_msg[kk] == flat)
         prev = kk - 1
         good = known & (prev >= 0)
         pp = np.where(prev >= 0, prev, 0)
-        if len(tob_msg):
-            good &= self._tob["interval"][pp] == self._tob["interval"][kk]
-        mid = self._mid(pp, good)
-        return float(mid[0]) if m.ndim == 0 else mid.reshape(m.shape)
+        good &= self._tob["interval"][pp] == self._tob["interval"][kk]
+        return pp, good
+
+    def _quote(self, ii: np.ndarray, good: np.ndarray) -> pd.DataFrame:
+        out = {}
+        for side in ("bid", "ask"):
+            px = self._tob[f"{side}_px"][ii].copy()
+            ok = good & (px >= 0)
+            px[~ok] = -1
+            qty = ticks_to_float(self._tob[f"{side}_qty"][ii], self.pair.qty_precision)
+            qty[~ok] = np.nan
+            out[f"{side}_ticks"], out[f"{side}_qty"] = px, qty
+        return pd.DataFrame(out)
+
+    def quote_before(self, t: TimesLike) -> pd.DataFrame:
+        """Best bid/ask in ticks (-1 when unknown or the side is empty) and their sizes (float, NaN likewise)
+        from every event stamped strictly before t (the state mid_before reads)."""
+        return self._quote(*self._before_rows(np.atleast_1d(to_ns_array(t)).ravel()))
+
+    def quote_pre(self, msg_id) -> pd.DataFrame:
+        """Like quote_before, for the state just before message `msg_id` (the state mid_pre reads)."""
+        return self._quote(*self._pre_rows(np.atleast_1d(np.asarray(msg_id, dtype=np.int64)).ravel()))
 
     def microprice_at(self, t: TimesLike) -> float | np.ndarray:
         """(bid * ask_size + ask * bid_size) / (bid_size + ask_size) as of t, float. NaN if invalid or a side
