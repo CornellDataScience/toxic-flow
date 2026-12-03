@@ -95,3 +95,88 @@ replace segments), the event log test builder.
 - D28 (OPEN): BTC intervals stay short (median 73 s, 16% of valid time in intervals under 2 min), and
   that censors 60 s orders. Changing D4 to compare only the top 10 levels would lengthen them; it is
   recorded, not applied.
+
+## M3: the event log
+
+**What changed**
+- **One matcher (D29).** `execsim.trades.Attributor` is the only fill/cancel matcher. It matches on the
+  item µs (+1 µs for a sweep's later prints), on the same book side and price. `attribute_trades` and the
+  event log both call it. The event log's own `TradeIndex`, `EventL3Book` and its ±100 ms
+  order-timestamp matcher are deleted.
+- **Rewrite.** `toxicflow/kraken/eventlog.py` runs one pass in stream order through `SimL3Book` (which now
+  reports qty ahead, level rank and the IDs dropped by truncation). It writes typed Parquet:
+  - `events.parquet` (msg_id, in_msg_idx, item/order/receive times, ±1 side, ticks and lots, queue
+    position, qty ahead, level rank, labels, matched trades, valid);
+  - `trades.parquet` (hidden_liquidity, matched_qty, the events each trade explains);
+  - `top_of_book.parquet` (new: best bid/ask, sizes, mid, spread in ticks, microprice, valid);
+  - `summary.json` (reconciliation checks).
+- **Labels:** D30 (structural reentry, `is_refill`) and D31 (`delete_kind` / `reduction_kind`; the old
+  `refill` is split into `size_up` and `readd`).
+- **Determinism:** `toxicflow/parquet_io.py` holds the fixed writer settings and a canonical content hash
+  (null masks and values, column by column). Tests compare hashes, not bytes.
+- **The `eventlog` stage:** `scripts/build_event_log.py` writes `data/derived/eventlog/` and skips the
+  build when its provenance is current.
+
+**Tests.** `tests/test_eventlog.py` was rewritten for the new API (15 tests):
+- the §4.1 regression (a delete stamped with its order's original time still matches its trade);
+- a print outside the item µs is not a fill;
+- a multi-order sweep in one message, and a multi-level sweep (+1 µs print → `trade_plausible`);
+- ambiguous reductions resolve to `unknown` (partial trade cover; trade_id hole);
+- structural reentry, and an old-timestamp add that is not one;
+- queue state; readd and amend; validity; an earlier cancel does not steal a later fill;
+- top of book and microprice; deterministic Parquet; `SimL3Book` against `L3Book`.
+
+A realdata test on hour 03 checks:
+- rows equal raw events;
+- consumed lots agree between events and trades;
+- no price has more fill volume than trade volume;
+- the event log's fills are exactly `attribute_trades`' fully covered reductions.
+
+**12 h capture.** The event log builds in 437 s (validity: 390 s). The whole `build_event_log.py --force`
+run (both stages) peaks at 2.9 GB RSS, in the summary pass; the builder itself holds about 600 MB. Two
+builds give identical content hashes for all three tables. Before = the M1 code (`git archive 91b4c6c`, old ±100 ms matcher on the per-order timestamp);
+after = this milestone.
+
+| | BTC before | BTC after | ETH before | ETH after |
+|---|---|---|---|---|
+| valid reductions (deletes + modify-downs) | 1,356,802 | 1,356,895 | 2,134,435 | 2,134,587 |
+| fill | 0.25% | 3.02% | 0.06% | 0.62% |
+| cancel | 99.43% | 96.98% | 99.85% | 99.38% |
+| unknown | 0.32% | 0.00% (40) | 0.08% | 0.00% (57) |
+| … at the touch: n | 102,529 | 102,558 | 100,485 | 100,499 |
+| … at the touch: fill | 3.29% | 39.96% | 1.38% | 13.12% |
+| … at the touch: cancel | 92.42% | 60.00% | 96.89% | 86.82% |
+| … at the touch: unknown | 4.30% | 0.04% | 1.73% | 0.06% |
+| trade volume explained by L3 reductions | 9.58% | 99.81% | 21.84% | 99.67% |
+| trades with hidden liquidity (in valid L3 time) | – | 53 (0.13%) | – | 34 (0.26%) |
+| fills not at the front of their queue (FIFO check) | 322 | 0 | 155 | 0 |
+| matches with trade time = anchor time (before: \|dt\| = 0 vs the order timestamp; after: fills matched in the item µs, the rest at +1 µs) | 0.0% | 99.0% | 0.1% | 99.3% |
+
+Why the fill share rose about twelvefold at the touch:
+- The old matcher looked for trades within ±100 ms of the event's own `timestamp`. For a delete that is
+  usually the order's original time, seconds or minutes earlier, so the real print, stamped at the
+  item's time, fell outside the window.
+- It also matched whatever print happened to fall inside that window. Its matches were spread uniformly
+  over ±100 ms (median |dt| 30 ms, 0.0% exact), so most fills it did find were wrong. That is why 322
+  "fills" sat behind other orders in the queue.
+- Anchored on the item µs, 99.8% (BTC) and 99.7% (ETH) of trade volume is explained by L3 reductions.
+  The rest is hidden liquidity: 53 and 34 prints.
+- Fills are still only 3.0% / 0.6% of all reductions, because 92% / 95% of reductions are cancels away
+  from the touch, which cannot be executions.
+- No unmatched print has a reduction just behind the touch in the same µs, so the at-the-touch test
+  does not hide multi-level sweeps.
+
+Adds (valid rows, BTC / ETH):
+
+| label | BTC | ETH |
+|---|---|---|
+| reentry (truncated ID at the deepest level) | 1,061,324 | 1,504,430 |
+| reentry (old timestamp at the deepest level) | 21,303 | 14,137 |
+| add_old_ts | 1 | 0 |
+| readd (recently deleted) | 494,149 | 757,573 |
+| readd (truncated ID, not at the deepest level) | 3,611 | 1,335 |
+| new | 882,215 | 1,449,461 |
+
+**Open items**
+- D33: prints with no visible reduction (hidden liquidity, 0.13% / 0.26% of trades) are not queue-aware
+  fills.

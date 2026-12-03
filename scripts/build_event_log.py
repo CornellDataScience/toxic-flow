@@ -1,149 +1,107 @@
-"""Build the event log: every L3 order event and every trade, matched to each other.
+"""Pipeline stage `eventlog`: every L3 order event and every trade, matched to each other.
 
-    python scripts/build_event_log.py                                   # every file under data/raw/l3/
-    python scripts/build_event_log.py data/raw/l3/2026-10-18/*.jsonl.gz --match-window-ms 5
+    python scripts/build_event_log.py            # every file under data/raw/{l3,public}
+    python scripts/build_event_log.py --force    # rebuild even if the output is current
 
-Outputs (default under data/derived/):
-  l3_events.csv.gz      one row per L3 order event (snapshot orders included), with
-                        book state around it and a label: new / reentry / refill /
-                        fill / partial_fill / cancel / amend / unknown / snapshot
-  trades.csv.gz         one row per trade, with the L3 event_ids it was matched to
+Writes, under --out (default data/derived/eventlog/), the tables documented in
+toxicflow/kraken/eventlog.py:
 
-Validity (which rows are valid=1, and trade-feed health) is read from the table of
-scripts/valid_intervals.py (data/derived/validity/), built first if it is missing or stale.
+    events.parquet       one row per L3 order event (snapshot orders included), labeled
+    trades.parquet       one row per trade, with the reductions it explains and hidden_liquidity
+    top_of_book.parquet  best bid/ask, sizes, mid, spread, microprice on every change
+    summary.json         reconciliation checks; warns when the unknown or hidden share is above 3%
+    provenance.json      inputs, config, code, row counts and content hashes
 
-Trades come from the public recordings for the same hours (plus one hour on each
-side), unless --public is given. Without trades, reductions at the touch are
-labeled unknown (no_trade_coverage). See toxicflow/kraken/eventlog.py for the rules.
-
-Calibrate the match window from the summary: if most matched trades have dt = 0,
-rerun with a small --match-window-ms (fewer false matches on a busy touch).
+Validity comes from the `validity` stage (scripts/valid_intervals.py), built first if missing or stale.
 """
 
 import argparse
-import csv
-import gzip
-import re
+import json
 import sys
-from collections import Counter
-from datetime import datetime, timedelta
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # import toxicflow without pip install -e
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import valid_intervals
-from toxicflow.conventions import GAP_NS, SYMBOLS
+from toxicflow.conventions import CONFIG, GAP_NS, SYMBOLS
 from toxicflow.execsim.reader import RecordingReader
+from toxicflow.execsim.trades import DEFAULT_TOLERANCE, TradeIndex
 from toxicflow.kraken.config import DATA_DIR
-from toxicflow.kraken.eventlog import EVENT_COLUMNS, TRADE_COLUMNS, EventLogBuilder, TradeIndex
-from toxicflow.provenance import write_provenance
+from toxicflow.kraken.eventlog import EVENTS_FILE, READD_WINDOW_NS, REENTRY_AGE_NS, SUMMARY_FILE, build
+from toxicflow.provenance import is_current, write_provenance
 
-HOUR = re.compile(r"_(\d{4}-\d{2}-\d{2}T\d{2})\.jsonl\.gz$")
-
-
-def public_files_for(l3_files: list[Path], raw: Path) -> list[Path]:
-    hours = set()
-    for p in l3_files:
-        m = HOUR.search(p.name)
-        if m:
-            h = datetime.strptime(m.group(1), "%Y-%m-%dT%H")
-            hours.update(h + timedelta(hours=d) for d in (-1, 0, 1))
-    out = [raw / "public" / h.strftime("%Y-%m-%d") / f"public_{h:%Y-%m-%dT%H}.jsonl.gz" for h in sorted(hours)]
-    return [p for p in out if p.exists()]
+STAGE = "eventlog"
+DEFAULT_OUT = DATA_DIR / "derived" / "eventlog"
 
 
-def pct(values, p):
-    s = sorted(values)
-    return s[min(len(s) - 1, int(p * len(s)))] if s else None
+def stage_config(symbols) -> dict:
+    return {"symbols": list(symbols), "gap_ns": GAP_NS, "reentry_age_ns": REENTRY_AGE_NS,
+            "readd_window_ns": READD_WINDOW_NS, "match_before_ns": DEFAULT_TOLERANCE.before_ns,
+            "match_after_ns": DEFAULT_TOLERANCE.after_ns, "conventions": CONFIG.as_dict()}
 
 
-def summary(counts: dict, fills_behind: Counter, builder: EventLogBuilder, trades: TradeIndex, trade_rows: list) -> None:
-    print("\n=== Event log summary (valid rows only) ===")
-    for sym in sorted(counts):
-        c = counts[sym]
-        total = sum(c.values())
-        valid = sum(n for (v, *_), n in c.items() if v)
-        print(f"\n{sym}: {total:,} rows, {valid:,} valid ({100 * valid / total if total else 0:.2f}%)")
-        print(f"  {'event_type':<10} {'action':<13} {'evidence':<18} {'rows':>12}")
-        for (v, et, act, evd), n in sorted(c.items(), key=lambda kv: (kv[0][1], -kv[1])):
-            if v:
-                print(f"  {et:<10} {act:<13} {evd:<18} {n:>12,}")
-        dts = builder.match_dts.get(sym, [])
-        if dts:
-            ms = [abs(d) / 1e6 for d in dts]
-            print(f"  matched trades: {len(dts):,}; |trade ts - event ts| ms: exact(0) "
-                  f"{100 * sum(d == 0 for d in dts) / len(dts):.1f}%, p50 {pct(ms, .5):.3f}, "
-                  f"p90 {pct(ms, .9):.3f}, p99 {pct(ms, .99):.3f}, max {max(ms):.3f}")
-        fills = fills_behind[sym]
-        if fills:
-            print(f"  fills/partial fills not at the front of the queue: {fills:,} (FIFO check; should be ~0)")
-        tr = [r for r in trade_rows if r[1] == sym and r[-1] == 1]
-        if tr:
-            vol = sum(float(r[7]) for r in tr)
-            matched = sum(float(r[9]) for r in tr)
-            unmatched_n = sum(1 for r in tr if float(r[9]) < float(r[7]))
-            print(f"  trades during valid L3 time: {len(tr):,}; volume matched to L3 {100 * matched / vol:.2f}%; "
-                  f"{unmatched_n:,} trades not fully matched (hidden/iceberg size, timing, or outside the window)")
-    diag = trades.feed.coverage.get("feeds", {}).get("trades", {}).get("diag", {})
-    print(f"\ntrade feed: {len(trades.trades):,} trades; validity diagnostics {diag}")
+def raw_files(raw: Path = DATA_DIR / "raw") -> tuple[list[Path], list[Path]]:
+    l3 = sorted((raw / "l3").glob("*/*.jsonl.gz"), key=lambda p: p.name)
+    pub = sorted((raw / "public").glob("*/*.jsonl.gz"), key=lambda p: p.name)
+    return l3, pub
 
 
-def main() -> None:
+def run(l3_files, public_files, out: Path = DEFAULT_OUT, symbols=SYMBOLS, force: bool = False,
+        validity_dir: Path = valid_intervals.DEFAULT_OUT, quiet: bool = False) -> dict:
+    """Build (or reuse) the event log. Returns the summary dict."""
+    validity = valid_intervals.run(l3_files, public_files, validity_dir, symbols, force=False, quiet=quiet)
+    inputs = [*l3_files, *public_files, validity_dir / valid_intervals.TABLE_FILE]
+    cfg = stage_config(symbols)
+    if not force and (out / EVENTS_FILE).exists() and is_current(out, STAGE, cfg, inputs):
+        if not quiet:
+            print(f"eventlog: up to date in {out}", file=sys.stderr)
+        return json.loads((out / SUMMARY_FILE).read_text())
+    t0 = time.time()
+    trades = TradeIndex.from_files(public_files, symbols, gap_ns=GAP_NS)
+    res = build(RecordingReader(files=l3_files, stream="l3", gap_ns=GAP_NS), trades, validity, out, symbols)
+    summary = res["summary"]
+    rows = {s: v["rows"]["events"] for s, v in summary["symbols"].items()}
+    write_provenance(out, cfg, inputs, stage=STAGE, extra={"rows": rows, "content_hash": summary["content_hash"],
+                                                           "seconds": round(time.time() - t0)})
+    if not quiet:
+        print(f"eventlog: built in {time.time() - t0:.0f}s -> {out}", file=sys.stderr)
+    return summary
+
+
+def format_summary(summary: dict) -> str:
+    lines = []
+    for sym, s in summary["symbols"].items():
+        r = s["reductions_valid"]
+        rt = s["reductions_valid_at_touch"]
+        t = s["trades"]
+        lines.append(f"{sym}: {s['rows']['events']:,} events ({s['rows']['valid']:,} valid); "
+                     f"rows == raw events: {s['rows'].get('rows_equal_raw_events')}")
+        lines.append("  reductions (valid)   n {:>10,}  ".format(r["n"]) + "  ".join(
+            f"{k} {v:.2%}" for k, v in r["share_count"].items()))
+        lines.append("  ... at the touch     n {:>10,}  ".format(rt["n"]) + "  ".join(
+            f"{k} {v:.2%}" for k, v in rt["share_count"].items()))
+        lines.append(f"  trades in valid L3: {t['l3_valid']:,}; hidden liquidity {t['hidden_liquidity']:,} "
+                     f"({(t['hidden_share'] or 0):.2%}); unmatched volume {(t['unmatched_volume_share'] or 0):.2%}")
+        lines.append(f"  adds: {s['add_evidence_valid']}")
+    for w in summary["warnings"]:
+        lines.append(f"WARNING {w}")
+    return "\n".join(lines)
+
+
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("files", nargs="*", type=Path, help="L3 .jsonl.gz files (default: all under data/raw/l3/)")
-    parser.add_argument("--public", nargs="*", type=Path, help="public .jsonl.gz files with trades (default: matching hours)")
-    parser.add_argument("--validity", type=Path, default=valid_intervals.DEFAULT_OUT,
-                        help="validity stage directory (built there if missing or stale)")
-    parser.add_argument("--match-window-ms", type=float, default=100, help="max |trade ts - L3 event ts| (default 100)")
-    parser.add_argument("--reentry-age-ms", type=float, default=100,
-                        help="an add whose own timestamp is this much older than its message is a reentry (default 100)")
-    parser.add_argument("--refill-window-s", type=float, default=60,
-                        help="re-adding an order ID deleted within this long counts as a refill (default 60)")
-    parser.add_argument("--out-dir", type=Path, default=DATA_DIR / "derived")
-    args = parser.parse_args()
-
-    raw = DATA_DIR / "raw"
-    files = sorted(args.files or (raw / "l3").glob("*/*.jsonl.gz"), key=lambda p: p.name)
-    if not files:
-        sys.exit(f"no L3 files found under {raw / 'l3'}")
-    public = sorted(args.public if args.public is not None else public_files_for(files, raw), key=lambda p: p.name)
-    print(f"loading trades from {len(public)} public file(s)", file=sys.stderr, flush=True)
-    if not public:
-        print("WARNING: no public files; touch reductions will be labeled unknown", file=sys.stderr)
-    validity = valid_intervals.run(files, public, args.validity, SYMBOLS)
-    trades = TradeIndex.from_files(public, feed=validity)
-
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    events_path = args.out_dir / "l3_events.csv.gz"
-    counts: dict[str, Counter] = {}
-    fills_behind: Counter = Counter()
-    with gzip.open(events_path, "wt", newline="", compresslevel=5) as fh:
-        w = csv.writer(fh)
-        w.writerow(EVENT_COLUMNS)
-
-        def emit(row):
-            w.writerow(row)
-            c = counts.setdefault(row[2], Counter())
-            c[(row[-1], row[7], row[19], row[20])] += 1
-            if row[-1] and row[19] in ("fill", "partial_fill") and row[14] not in ("", "0"):
-                fills_behind[row[2]] += 1
-
-        builder = EventLogBuilder(trades, emit, validity, args.match_window_ms, args.reentry_age_ms,
-                                  args.refill_window_s)
-        for rec in RecordingReader(files=files, stream="l3", gap_ns=GAP_NS):
-            builder.feed(rec)
-        builder.finish()
-
-    trades_path = args.out_dir / "trades.csv.gz"
-    trade_rows = list(builder.trade_rows())
-    with gzip.open(trades_path, "wt", newline="", compresslevel=5) as fh:
-        w = csv.writer(fh)
-        w.writerow(TRADE_COLUMNS)
-        w.writerows(trade_rows)
-    write_provenance(args.out_dir, {k: str(v) for k, v in vars(args).items()}, [*files, *public, args.validity],
-                     stage="event_log_csv")
-    summary(counts, fills_behind, builder, trades, trade_rows)
-    print(f"\nwritten: {events_path} ({builder.event_id:,} rows), {trades_path} ({len(trade_rows):,} rows)")
+    parser.add_argument("--symbols", nargs="*", default=list(SYMBOLS))
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--validity", type=Path, default=valid_intervals.DEFAULT_OUT)
+    parser.add_argument("--force", action="store_true", help="rebuild even if the output is current")
+    args = parser.parse_args(argv)
+    l3, pub = raw_files()
+    if not l3:
+        sys.exit(f"no L3 files found under {DATA_DIR / 'raw' / 'l3'}")
+    summary = run(l3, pub, args.out, args.symbols, args.force, args.validity)
+    print(format_summary(summary))
 
 
 if __name__ == "__main__":

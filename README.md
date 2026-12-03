@@ -54,6 +54,7 @@ increase per key, so two people using the same key at the same moment can hit
 | `scripts/record.py` | L3 only | Collector: writes raw L2 + trades (+ L3) to `data/raw/`, rotating files hourly |
 | `scripts/validate_recording.py` | no | Replays recorded files offline through `toxicflow.validity`; prints checksum failure rate, resyncs, gaps/uptime |
 | `scripts/valid_intervals.py` | no | Pipeline stage `validity`: writes `data/derived/validity/valid_intervals.parquet` + `coverage.json` (see below) |
+| `scripts/build_event_log.py` | no | Pipeline stage `eventlog`: writes `data/derived/eventlog/{events,trades,top_of_book}.parquet` + `summary.json` (see below) |
 
 ### Data validity
 
@@ -64,6 +65,19 @@ failure, a silence longer than `conventions.GAP_S`, a reconnect, a truncated fil
 going backwards, or a fresh snapshot that differs from the running book (D4). An hourly file
 rotation is seamless when its fresh snapshot equals the running book. The event log, `BookQuery`,
 the execsim replay and trade attribution all read this table; none of them decides validity itself.
+
+### Event log
+
+`toxicflow/kraken/eventlog.py` turns the L3 stream into one row per order event (`events.parquet`),
+one per trade (`trades.parquet`) and one per top-of-book change (`top_of_book.parquet`, with mid,
+spread and microprice). Integers are exact ticks/lots, the clock is the item timestamp, side is ±1,
+and `valid` says whether the row lies inside a valid L3 interval. Deletes and quantity-reducing
+modifies get `delete_kind` / `reduction_kind` = fill | cancel | unknown, from the same µs-exact trade
+matcher the simulator uses (`execsim.trades.Attributor`, DECISIONS.md D29). A trade fills a
+reduction only if it was stamped in the reduction's item microsecond, on the same book side and at
+the same price. Adds of orders that scroll back into the 100-level depth are `reentry` / `is_refill`
+(D30), not new orders. `summary.json` reconciles rows against raw events and fill volume against
+trade volume, and warns when the unknown or hidden-liquidity share is above 3%.
 
 Typical first run:
 

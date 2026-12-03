@@ -24,6 +24,9 @@ belongs to a real fill. Each reduction is labeled once (never per order) as slic
     L3 label         not covered and the feed is unhealthy there (no coverage, trade_id gap,
                      unusable or conflicting print): L3_MODIFY_DOWN / L3_DELETE_AMBIGUOUS
 
+Attributor is that matcher, and the only one: attribute_trades (the simulator's pass) and the event
+log (toxicflow.kraken.eventlog) both call it, so a reduction gets the same label in both.
+
 Trades are loaded once (TradeIndex) and never reach a strategy, so no future information can
 enter a decision (§6.5.5).
 """
@@ -83,6 +86,7 @@ class Trade:
     ts_ns: int  # exchange timestamp (µs precision on the wire)
     ord_type: str | None
     ref: tuple[int, int]  # (StreamRecord.seq, index in the message) in the public stream
+    recv_ns: int = 0  # local receive time of its message
 
     @property
     def maker_book_side(self) -> str | None:
@@ -122,7 +126,7 @@ class TradeIndex:
             for p in tracker.feed_record(rec):
                 side = {"buy": Side.BUY, "sell": Side.SELL}.get(p.taker_side)
                 trades[p.symbol].append(Trade(p.symbol, side, p.price, p.qty, p.trade_id, p.ts_ns, p.ord_type,
-                                              (p.seq, p.index)))
+                                              (p.seq, p.index), p.recv_ns))
         feed = Validity.from_trackers([tracker])
         for ts_list in trades.values():
             ts_list.sort(key=lambda t: (t.ts_ns, t.trade_id is None, t.trade_id or 0, t.ref))
@@ -208,6 +212,66 @@ class _Pools:
                 if self.left[(symbol, t.ref)] > 0]
 
 
+class Attributor:
+    """The one fill/cancel matcher (DECISIONS.md D29). Feed it every plausible execution of the trusted
+    L3 stream, in stream order; each call consumes trade volume once and returns the reduction's slices.
+
+    A trade explains a reduction when it hit the same book side at the same price and is stamped in the
+    reduction's ITEM microsecond (TRADE_CONFIRMED) or inside the tolerance after it (TRADE_PLAUSIBLE).
+    The per-order `timestamp` is never used: for deletes it is often the order's original time (§4.1).
+    Used by attribute_trades (the simulator) and by the event log, so both label every reduction alike.
+    """
+
+    def __init__(self, index: TradeIndex):
+        self.index = index
+        self.tol = index.tolerance
+        self.pools = _Pools(index)
+        self.links: dict[tuple[str, tuple[int, int]], list] = defaultdict(list)  # trade -> keys that used it
+
+    def attribute(self, ev: BookEvent, sym: str, item_ts: int | None, key=None) -> tuple[EvidencePart, ...]:
+        """Slices of `ev.reduction` (ev must pass is_plausible_execution). `key`, if given, is recorded
+        against every trade the reduction consumes (see `links`)."""
+        volume = ev.reduction
+        fallback = l3_evidence(Mechanism.LEVEL, ev.kind)  # MODIFY_DOWN or DELETE_AMBIGUOUS
+        if item_ts is None:
+            return (EvidencePart(volume, fallback),)
+        us = item_ts // US * US
+        tol, pools = self.tol, self.pools
+        exact_qty, exact_ids, near_qty, near_ids = Decimal(0), [], Decimal(0), []
+        remaining = volume
+        for t in pools.window(sym, ev.side, ev.price_before, us - tol.before_ns, us + tol.after_ns):
+            k = (sym, t.ref)
+            take = min(remaining, pools.left[k])
+            pools.left[k] -= take
+            remaining -= take
+            if key is not None:
+                self.links[k].append(key)
+            if t.ts_ns == us:
+                exact_qty += take
+                exact_ids.append(t.trade_id)
+            else:
+                near_qty += take
+                near_ids.append(t.trade_id)
+            if remaining == 0:
+                break
+        parts = []
+        if exact_qty:
+            parts.append(EvidencePart(exact_qty, Evidence.TRADE_CONFIRMED,
+                                      tuple(i for i in exact_ids if i is not None)))
+        if near_qty:
+            parts.append(EvidencePart(near_qty, Evidence.TRADE_PLAUSIBLE,
+                                      tuple(i for i in near_ids if i is not None)))
+        if remaining:
+            parts.append(EvidencePart(remaining, Evidence.TRADE_ABSENT if self.index.healthy(sym, item_ts) else fallback))
+        return tuple(parts)
+
+    def used(self) -> dict[tuple[str, tuple[int, int]], Decimal]:
+        """(symbol, trade ref) -> volume attributed so far."""
+        left = self.pools.left
+        return {(sym, t.ref): t.qty - left[(sym, t.ref)]
+                for sym, ts in self.index.trades.items() for t in ts if (sym, t.ref) in left}
+
+
 def attribute_trades(cfg: SimConfig, index: TradeIndex, files: Sequence[Path] | None = None,
                      records: Iterable[StreamRecord] | None = None,
                      validity: Validity | None = None) -> TradeAttribution:
@@ -220,8 +284,7 @@ def attribute_trades(cfg: SimConfig, index: TradeIndex, files: Sequence[Path] | 
     if validity is None:
         records = list(records)
         validity = Validity.build(l3_records=records, symbols=cfg.symbols)
-    tol = index.tolerance
-    pools = _Pools(index)
+    attributor = Attributor(index)
     books: dict[str, SimL3Book] = {}
     meta: dict | None = None
     by_ref: dict[tuple[int, int], AttributedReduction] = {}
@@ -263,48 +326,15 @@ def attribute_trades(cfg: SimConfig, index: TradeIndex, files: Sequence[Path] | 
             for ev in book.last_events:
                 if not is_plausible_execution(ev):
                     continue
-                parts = _attribute(ev, sym, item_ts, index, pools, tol)
+                parts = attributor.attribute(ev, sym, item_ts)
                 by_ref[(rec.seq, ev.event_index)] = AttributedReduction(
                     ev.order_id, ev.kind, ev.side, ev.price_before, ev.reduction, parts)
                 for part in parts:
                     red_count[(sym, ev.kind, part.evidence.name)] += 1
                     red_qty[(sym, ev.kind, part.evidence.name)] += part.qty
-    used = {(sym, t.ref): t.qty - pools.left[(sym, t.ref)]
-            for sym, ts in index.trades.items() for t in ts if (sym, t.ref) in pools.left}
-    stats = _stats(index, pools, used, red_count, red_qty, l3_span)
-    return TradeAttribution(by_ref, used, stats, tol)
-
-
-def _attribute(ev: BookEvent, sym: str, item_ts: int | None, index: TradeIndex, pools: _Pools,
-               tol: MatchTolerance) -> tuple[EvidencePart, ...]:
-    volume = ev.reduction
-    fallback = l3_evidence(Mechanism.LEVEL, ev.kind)  # MODIFY_DOWN or DELETE_AMBIGUOUS
-    if item_ts is None:
-        return (EvidencePart(volume, fallback),)
-    us = item_ts // US * US
-    exact_qty, exact_ids, near_qty, near_ids = Decimal(0), [], Decimal(0), []
-    remaining = volume
-    for t in pools.window(sym, ev.side, ev.price_before, us - tol.before_ns, us + tol.after_ns):
-        key = (sym, t.ref)
-        take = min(remaining, pools.left[key])
-        pools.left[key] -= take
-        remaining -= take
-        if t.ts_ns == us:
-            exact_qty += take
-            exact_ids.append(t.trade_id)
-        else:
-            near_qty += take
-            near_ids.append(t.trade_id)
-        if remaining == 0:
-            break
-    parts = []
-    if exact_qty:
-        parts.append(EvidencePart(exact_qty, Evidence.TRADE_CONFIRMED, tuple(i for i in exact_ids if i is not None)))
-    if near_qty:
-        parts.append(EvidencePart(near_qty, Evidence.TRADE_PLAUSIBLE, tuple(i for i in near_ids if i is not None)))
-    if remaining:
-        parts.append(EvidencePart(remaining, Evidence.TRADE_ABSENT if index.healthy(sym, item_ts) else fallback))
-    return tuple(parts)
+    used = attributor.used()
+    stats = _stats(index, attributor.pools, used, red_count, red_qty, l3_span)
+    return TradeAttribution(by_ref, used, stats, index.tolerance)
 
 
 def _stats(index, pools, used, red_count, red_qty, l3_span) -> dict:

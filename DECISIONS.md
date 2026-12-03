@@ -125,3 +125,63 @@ conservatively that still needs a team call.
   the depth-reentry labels and any deep-book feature. The choice belongs to whoever owns the
   analysis. `coverage.json` reports `median_length_if_only_top10_breaks_s` so the trade-off stays
   visible.
+
+### D29: One fill/cancel matcher, anchored on the item timestamp
+- **Decided:** `execsim.trades.Attributor` is the only matcher. `attribute_trades` (the simulator) and the
+  event log both call it, so a reduction carries the same label everywhere (a realdata test checks this on
+  one hour).
+  - A trade explains a reduction when it hit the same book side at the same price, stamped in the
+    reduction's item µs (TRADE_CONFIRMED) or up to 1 µs later (TRADE_PLAUSIBLE: a sweep's later prints).
+  - Volume is consumed once, in L3 stream order.
+  - Only plausible executions (a quantity reduction at the touch) can consume trades.
+  - The old ±100 ms window around the per-order `timestamp` is deleted.
+- **Labels from the slices:**
+  - Trades cover the whole reduction → `fill`.
+  - They cover part of it → `unknown` (`trades_partial`).
+  - None, with a healthy trade feed → `cancel` (`no_trade`).
+  - None, with a feed hole → `unknown` (`no_trade_coverage`).
+  - A reduction away from the touch → `cancel` (`not_at_touch`).
+- **Why:** review §4.1. The per-order timestamp of a delete is often the order's original time, so the
+  old matcher anchored on the wrong clock (0.0% of its matches were µs-exact on the 12 h capture).
+
+### D30: Depth re-entry is defined structurally
+- **Evidence (12 h, both symbols, trusted items).** 2,558,920 adds carry an own timestamp ≥ 100 ms older than
+  their item:
+  - **Where they land:** all but one at the deepest visible level of their side.
+  - **Which IDs:** 98.6% (2,523,482) had been dropped by depth truncation earlier; 32,558 were never seen
+    (beyond the depth since our snapshot); 2,879 were seen before but not tracked as truncated.
+  - **Age:** median 62 s (truncated IDs), 7 s (unseen).
+  - **What happens next:** 95% are truncated and re-added again (churn at the depth edge), 2.0% are
+    deleted away from the touch, and about 1,250 later reduce at the touch.
+  - **Fresh-timestamp adds of truncated IDs:** 42,792 at the deepest level (orders amended while out of
+    view), 4,444 elsewhere.
+- **Rule** (`kraken.eventlog._add_label`):
+  - An add at the deepest level of its side whose ID was dropped by truncation, or whose own timestamp is
+    ≥ 100 ms older than its item → `reentry`, `is_refill = True`.
+  - An old-timestamp add elsewhere → `add_old_ts`.
+  - A truncated or recently deleted (60 s) ID elsewhere → `readd`.
+  - An ID still on the book → `duplicate_add`.
+  - Otherwise → `new`.
+
+### D31: Label names
+- **Decided:**
+  - `is_refill` (bool) marks depth re-entries.
+  - `delete_kind` (deletes) and `reduction_kind` (quantity-reducing modifies) take fill | cancel | unknown.
+  - The old `refill` label is split: `size_up` (a modify that raises qty and loses its place) and `readd`
+    (re-add of a known ID).
+  - Other actions: `new`, `reentry`, `add_old_ts`, `duplicate_add`, `amend`, `modify_same`,
+    `modify_down`, `delete`, `unknown_order`, `unsynced`, `snapshot`.
+  - `evidence` names the rule that fired.
+
+### D32: Event log tables
+- **Decided:**
+  - **Clock and ordering:** `msg_id` is the message position (D22); `exchange_ts_ns` is the item time
+    (D1); `order_ts_ns` is kept for reference only.
+  - **Encoding:** side is ±1; prices and sizes are int ticks and lots, with float convenience columns.
+  - **Files:** `events.parquet` is sorted by (msg_id, symbol, in_msg_idx), i.e. stream order.
+    `top_of_book.parquet` gets one row per change after each item. `trades.parquet` flags
+    `hidden_liquidity = matched_qty < qty` (null outside valid L3 time).
+  - **Determinism:** zstd level 3, fixed row groups. Determinism is checked by a canonical content hash
+    (`parquet_io.content_hash`), never by file bytes.
+  - **Book:** the event log uses `SimL3Book`, the simulator's book, now with per-event qty ahead and
+    level rank.

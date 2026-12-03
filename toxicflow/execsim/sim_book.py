@@ -50,6 +50,11 @@ class BookEvent:
     event_timestamp: str | None  # the event's own string (metadata, may be old)
     event_index: int  # index within the item, bids first then asks
     position: StreamRecord | None
+    qty_ahead_before: Decimal | None = None  # quantity ahead in its level (track_queue only)
+    qty_ahead_after: Decimal | None = None
+    level_rank_before: int | None = None  # 1 = touch (track_queue only)
+    level_rank_after: int | None = None
+    levels_after: int | None = None  # price levels on its side right after the event (track_queue only)
 
     @property
     def noop(self) -> bool:
@@ -73,6 +78,7 @@ class ApplyInfo:
     ignored_unsynced: bool
     n_events: int
     truncated: tuple[tuple[str, Decimal, int], ...]  # (side, price, n_orders) levels dropped by depth
+    dropped_orders: tuple[str, ...] = ()  # IDs of the orders in those levels
 
 
 class ReadOnlyBookView:
@@ -163,6 +169,7 @@ class SimL3Book(L3Book):
             ignored_unsynced=result is None,
             n_events=len(events),
             truncated=tuple((name, price, len(oids)) for name, price, oids in self._dropped),
+            dropped_orders=tuple(oid for _, _, oids in self._dropped for oid in oids),
         )
         self._pending = []
         return result
@@ -192,6 +199,11 @@ class SimL3Book(L3Book):
                 # rule, which the L3 checksum confirms: it hashes orders in queue order)
                 kept_place = (kind == "modify" and before is not None and before[:2] == (name, ev["limit_price"])
                               and ev["order_qty"] <= before[3])
+                ahead_b = rank_b = ahead_a = rank_a = None
+                if before is not None and self.track_queue:
+                    ahead_b, rank_b = before[4], before[5]
+                if after is not None and self.track_queue:
+                    ahead_a, rank_a = after[4], after[5]
                 self._pending.append(
                     BookEvent(
                         kind=kind,
@@ -215,20 +227,31 @@ class SimL3Book(L3Book):
                         event_timestamp=ev.get("timestamp"),
                         event_index=index,
                         position=self._position,
+                        qty_ahead_before=ahead_b,
+                        qty_ahead_after=ahead_a,
+                        level_rank_before=rank_b,
+                        level_rank_after=rank_a,
+                        levels_after=len(self.side(name)) if self.track_queue else None,
                     )
                 )
                 index += 1
 
-    def _order_state(self, oid: str) -> tuple[str, Decimal, int | None, Decimal] | None:
+    def _order_state(self, oid: str) -> tuple[str, Decimal, int | None, Decimal, Decimal | None, int | None] | None:
+        """(side, price, queue index, qty, qty ahead, level rank); the last three only with track_queue."""
         loc = self.orders.get(oid)
         if loc is None:
             return None
         name, price = loc
-        level = self.side(name)[price]
-        queue_index = None
-        if self.track_queue:
-            queue_index = next(i for i, other in enumerate(level) if other == oid)
-        return name, price, queue_index, level[oid]
+        side = self.side(name)
+        level = side[price]
+        if not self.track_queue:
+            return name, price, None, level[oid], None, None
+        ahead = Decimal(0)
+        for i, (other, q) in enumerate(level.items()):
+            if other == oid:
+                return name, price, i, q, ahead, side.index(price) + 1
+            ahead += q
+        raise AssertionError(f"{oid} indexed at {price} but not in its level")
 
     def _drop_level(self, side, level) -> None:
         name = "bids" if side is self.bids else "asks"
