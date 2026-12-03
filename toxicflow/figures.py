@@ -183,8 +183,9 @@ def fig_concentration(t):
     return fig, cap
 
 
-def _conditional(t, table: str, population: str, title: str):
+def _conditional(t, table: str, population: str, title: str, variant: str = "adverse"):
     cond = t[table]
+    cond = cond[cond["variant"] == variant]
     syms = _symbols(t)
     splits = list(dict.fromkeys(cond["split"])) if len(cond) else []
     ncol = min(4, max(len(splits), 1))
@@ -207,10 +208,49 @@ def _conditional(t, table: str, population: str, title: str):
             ax.tick_params(labelsize=6)
         for j in range(len(splits), per * ncol):
             axes[i * per + j // ncol][j % ncol].set_visible(False)
-    cap = (f"{title}: adverse(h) by bucket, {population}, volume-weighted, mid reference. Terciles are within the "
+    cap = (f"{title}: {variant}(h) by bucket, {population}, volume-weighted, mid reference. Terciles are within the "
            f"symbol. Dashed: thin bucket.")
     if thin:
         cap += " Thin: " + ", ".join(thin) + "."
+    return fig, cap
+
+
+def fig_conditional_sim_net(t):
+    return _conditional(t, "conditional_sim", f"queue-aware simulated fills, {LATENCY_NS // MS} ms latency",
+                        f"Conditional net PnL (simulated, fee {CONFIG.fee_bps:g} bps; below zero = losing)", "net")
+
+
+def fig_conditional_maker_net(t):
+    return _conditional(t, "conditional_maker", "real maker fills",
+                        f"Conditional net PnL (real makers, fee {CONFIG.fee_bps:g} bps; below zero = losing)", "net")
+
+
+def fig_hour_of_day(t):
+    syms = _symbols(t)
+    d = t["hour_of_day"]
+    pops = ("queue_aware", "naive", "maker")
+    fig, axes = plt.subplots(len(syms), 2, figsize=(12, 3.6 * len(syms)), squeeze=False, sharey="row")
+    for i, sym in enumerate(syms):
+        for j, part in enumerate(("adverse", "net")):
+            ax = axes[i][j]
+            for k, pop in enumerate(pops):
+                g = d[(d["symbol"] == sym) & (d["population"] == pop) & (d["part"] == part)].sort_values("hour_utc")
+                x = g["hour_utc"] + (k - 1) * 0.2
+                ax.errorbar(x, g["value"], yerr=[g["value"] - g["low"], g["high"] - g["value"]], fmt="none",
+                            ecolor=POP_COLOR[pop], linewidth=1)
+                thin = g["thin"].astype(bool).to_numpy()
+                ax.scatter(x, g["value"], s=18, edgecolors=POP_COLOR[pop],
+                           facecolors=np.where(thin, SURFACE, POP_COLOR[pop]), label=POP_LABEL[pop], zorder=3)
+            ax.axhline(0, color=INK2, linewidth=0.8)
+            ax.set_xticks(range(0, 24, 2))
+            ax.set_xlim(-0.6, 23.6)
+            ax.set_xlabel("hour of fill (UTC)")
+            ax.set_ylabel("bps of mid0")
+            ax.set_title(f"{sym}: {part} at 1 s")
+            ax.legend(fontsize=7)
+    cap = (f"Hour of day: mean adverse and net at 1 s by UTC hour of the fill, {HEADLINE}, with 95 % block-bootstrap "
+           f"intervals. Hollow markers are thin (D14); their intervals are not reliable. {int(d['thin'].sum())} of "
+           f"{len(d)} points are thin.")
     return fig, cap
 
 
@@ -435,7 +475,10 @@ FIGURES = [("01_headline_curves", fig_headline, (QA, NV, MK)), ("02_pnl_split", 
            ("08_sim_vs_real", fig_sim_vs_real, (QA, "maker_joined_best", MK)),
            ("09_fills_vs_cancels", fig_fills_vs_cancels, (MK, "cancels")),
            ("10_latency", fig_latency, tuple(f"queue_aware_{x // MS}ms" for x in LATENCY_SWEEP_NS)),
-           ("11_robustness", fig_robustness, (QA, "stop", MK)), ("12_shadow", fig_shadow, ())]
+           ("11_robustness", fig_robustness, (QA, "stop", MK)), ("12_shadow", fig_shadow, ()),
+           ("13_conditional_sim_net", fig_conditional_sim_net, (QA,)),
+           ("14_conditional_maker_net", fig_conditional_maker_net, (MK,)),
+           ("15_hour_of_day", fig_hour_of_day, (QA, NV, MK))]
 
 
 def n_line(t, pops) -> str:

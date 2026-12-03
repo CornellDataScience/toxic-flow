@@ -131,13 +131,28 @@ def _terciles(x: pd.Series) -> pd.Series:
                      index=x.index)
 
 
+def hour_rows(bs: BlockBootstrap, pops: dict, sym: str) -> list[dict]:
+    """Volume-weighted adverse and net at COND_H by UTC hour of the fill, per main population. Hours without
+    fills have no row. An hour holds at most 12 five-minute blocks per day of data, so D14 flags it thin until
+    the capture spans at least two days."""
+    rows = []
+    for name in MAIN:
+        df = pops[name]
+        hour = (df["ts_ns"] // (3600 * S)) % 24
+        for h, g in df.groupby(hour):
+            for part in ("adverse", "net"):
+                rows.append(_est_row(bs.mean(g["ts_ns"], g[f"{part}_bps_{COND_H}"], _w(g)), symbol=sym,
+                                     population=name, hour_utc=int(h), part=part, horizon=COND_H))
+    return rows
+
+
 def compute(data: dict) -> dict[str, pd.DataFrame]:
     """Every report table from `load(inputs)`."""
     pops, orders = data["pops"], data["orders"]
     symbols = sorted(set(pops["queue_aware"]["symbol"]) | set(pops["maker"]["symbol"]))
     t: dict[str, list] = {k: [] for k in ("curves", "headline", "pnl_split", "distribution", "concentration",
                                           "lorenz", "conditional_sim", "conditional_maker", "fill_rates",
-                                          "differences", "sim_vs_real")}
+                                          "differences", "sim_vs_real", "hour_of_day")}
     for sym in symbols:
         P = {k: v[v["symbol"] == sym].reset_index(drop=True) for k, v in pops.items()}
         bs = _plan(P, sym)
@@ -219,8 +234,8 @@ def compute(data: dict) -> dict[str, pd.DataFrame]:
         for split, key in splits.items():
             key = pd.Series(key, index=qa.index)
             for bucket, g in qa.groupby(key):
-                t["conditional_sim"] += [{**r, "split": split, "bucket": bucket}
-                                         for r in curve_rows(bs, g, sym, "queue_aware")]
+                rows = curve_rows(bs, g, sym, "queue_aware") + curve_rows(bs, g, sym, "queue_aware", "net", "net_bps_")
+                t["conditional_sim"] += [{**r, "split": split, "bucket": bucket} for r in rows]
         # 6: conditional curves, real makers
         mk = P["maker"]
         first = mk["event_rank"] == 1
@@ -233,8 +248,9 @@ def compute(data: dict) -> dict[str, pd.DataFrame]:
         }
         for split, key in msplits.items():
             for bucket, g in mk.groupby(key):
-                t["conditional_maker"] += [{**r, "split": split, "bucket": bucket}
-                                           for r in curve_rows(bs, g, sym, "maker")]
+                rows = curve_rows(bs, g, sym, "maker") + curve_rows(bs, g, sym, "maker", "net", "net_bps_")
+                t["conditional_maker"] += [{**r, "split": split, "bucket": bucket} for r in rows]
+        t["hour_of_day"] += hour_rows(bs, P, sym)
         # 7 and 8: fill rates and difference curves
         for L in LATENCY_SWEEP_NS:
             for mode in ("queue_aware", "naive"):

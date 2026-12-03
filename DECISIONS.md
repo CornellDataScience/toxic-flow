@@ -290,3 +290,9 @@ conservatively that still needs a team call.
   drift adjustment subtracts their mean per symbol, side and horizon.
 - **Bootstrap:** one resampling plan per symbol over the union of all populations' fill times, so
   every comparison between populations resamples the same blocks (D14).
+
+### D40: Net PnL by bucket, and hour of day
+- **Decided:** the conditional tables carry `net` next to `adverse` (column `variant`). `hour_of_day` reports
+  volume-weighted adverse and net at 1 s by UTC hour of the fill for the three main populations.
+- **Why:** adverse alone does not show whether a bucket loses money. Hour of day was a requested split. The D14
+  thin rule applies unchanged, so one day or less of data makes every hour thin.

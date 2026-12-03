@@ -241,7 +241,7 @@ One command runs every stage from `data/raw/`, reusing a stage's output when its
 (config, input contents, code) matches: validity, event log, shadow validation, simulator (every
 latency), maker population, markouts, then the study. It writes `data/reports/<run_id>/`:
 `report.md` (headline numbers with block-bootstrap CIs, coverage, shadow results, methods, thin
-buckets, caveats, OPEN decisions), `figures/` (12 figures) and `tables/` (a CSV for every plotted
+buckets, caveats, OPEN decisions), `figures/` (15 figures) and `tables/` (a CSV for every plotted
 number). `toxicflow/study.py` computes the tables from the saved Parquet tables only;
 `toxicflow/figures.py` draws from those tables. Definitions are in `DECISIONS.md` (D1–D16 and
 later entries) and in the module docstrings of `toxicflow/markouts.py` and `toxicflow/simulate.py`.

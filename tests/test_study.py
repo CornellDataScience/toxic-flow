@@ -160,8 +160,33 @@ def test_concentration_and_conditional_tables(tables):
     assert sv.loc[("BTC/USD", "real_joined_best"), "median_time_to_fill_s"] == pytest.approx(3.0)
 
 
+def test_conditional_net_is_adverse_plus_spread_captured(tables):
+    keys = ["symbol", "split", "bucket", "horizon"]
+    for name in ("conditional_sim", "conditional_maker"):
+        c = tables[name]
+        a = c[c["variant"] == "adverse"].set_index(keys)["value"].sort_index()
+        n = c[c["variant"] == "net"].set_index(keys)["value"].sort_index()
+        assert len(a) and a.index.equals(n.index)
+        np.testing.assert_allclose(n.to_numpy(), a.to_numpy() + 0.5)  # synthetic spread captured 0.5, no fee
+
+
+def test_hour_of_day_uses_the_utc_hour_and_volume_weights(tables):
+    s = synthetic()["sim"]
+    qa = s[(s["symbol"] == "BTC/USD") & (s["mode"] == "queue_aware") & (s["rule"] == "cross_fills")
+           & (s["latency_ns"] == LATENCY_NS)]
+    hour = pd.to_datetime(qa["ts_ns"], unit="ns", utc=True).dt.hour
+    h = tables["hour_of_day"]
+    h = h[(h["symbol"] == "BTC/USD") & (h["population"] == "queue_aware") & (h["part"] == "net")]
+    assert sorted(h["hour_utc"]) == sorted(hour.unique())
+    for r in h.itertuples():
+        g = qa[hour == r.hour_utc]
+        assert r.n == len(g)
+        assert r.value == pytest.approx(np.average(g[f"net_bps_{horizon_label(S)}"], weights=g["qty"]))
+        assert r.thin  # one hour holds at most 12 five-minute blocks
+
+
 def test_every_figure_draws(tables, tmp_path):
     caps = figures.draw_all(tables, tmp_path)
-    assert len(caps) == 12 and all((tmp_path / f"{k}.png").stat().st_size > 10_000 for k in caps)
+    assert len(caps) == 15 and all((tmp_path / f"{k}.png").stat().st_size > 10_000 for k in caps)
     assert all("N (fills" in c or "orders" in c for c in caps.values())
     assert all("weighted" in c or "Shadow" in c or "fill rates" in c for c in caps.values())
