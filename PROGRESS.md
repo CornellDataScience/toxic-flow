@@ -450,3 +450,90 @@ uncontended figure.
 - naive fill side, price and window bounds (ported from the deleted `markout_curve` naive tests).
 
 **Open items:** none.
+
+## M8: markouts
+
+**What changed**
+- `toxicflow/markouts.py` is the one markout module. `add_markouts` adds columns to any fill table
+  (simulated fills, real maker fills, cancels, placebo times) using BookQuery only. Columns, at every
+  D15 horizon, in bps and ticks:
+  - `mid0` (D5): the mid just before the fill's message (`quote_pre`). A fill without an L3 message
+    (naive) uses everything stamped strictly before the print (`quote_before`).
+  - `half_spread`, `spread_captured`, `adverse(h)` (D6), `net(h)` (D12, fee 0), `toxic(h)` (D13).
+  - Variants:
+    - the microprice reference (`micro0`, `adverse_micro`);
+    - `mid_with_order` (our price merged into the pre-fill book as the touch: the old definition);
+    - drift adjustment: the fill markout minus the placebo mean at the same horizon, per symbol and
+      side.
+  - `pre_vol_bps`: realized volatility from mids strictly before the fill, for the conditional
+    terciles.
+- **Placebo:** adverse(h) measured from the simulator's placement decision times, which come from the
+  same Poisson schedule. Same sides and horizons, no fill. Saved as `placebo.parquet`.
+- **Validity:** a horizon is NA when [t, t + h] leaves the fill's valid interval or runs past the
+  data. BookQuery never bridges a gap. `drops.csv` counts drops per population, symbol and horizon.
+- `toxicflow/bootstrap.py` (D14) is the 5-minute block bootstrap, B = 1000, seed 7. The M8 checks use
+  it, so it arrives here rather than in M10. It supports weighted means, shares, differences with
+  joint block resampling, and arbitrary statistics. Every estimate carries `n`, `blocks` and `thin`
+  (< 200 or < 20 blocks).
+- `scripts/markouts.py` (stage `markouts`) runs on the simulated fill slices, the real maker fills
+  and the cancels. It writes `data/derived/markouts/`: the four tables, `drops.csv`, `checks.json`
+  and `provenance.json`. The stage fails if a check fails:
+  - **sanity:** the volume-weighted mean adverse of headline queue-aware fills at 1 s is negative.
+    The horizons ≤ 1 s are reported with CIs;
+  - **placebo:** the CI of the placebo mean contains 0 at every horizon;
+  - **shift:** moving every headline fill 1 s later must change mean adverse. The joint-bootstrap CI
+    of (shifted − original) must exclude 0 at some horizon ≤ 1 s. An unchanged curve would indicate
+    lookahead.
+- **Probe-replay mid sampling deleted.** `execsim.markouts.sample_mids` no longer replays the
+  recording with a probe strategy. It now reads mids from BookQuery (`mid_before`), with the same
+  missing-mid reasons. `markout_curve.sample_quotes` is deleted with `markout_curve.py` (M10).
+
+**Results (12 h; markouts stage 28 s)**
+
+Checks at 100 ms latency, headline population:
+
+| check | BTC/USD | ETH/USD |
+|---|---|---|
+| sanity: mean adverse at 10 ms / 100 ms / 1 s (bps) | −0.28 / −0.38 / −0.52 | −0.35 / −0.51 / −0.68 |
+| placebo: largest absolute mean over all horizons (bps) | 0.010 (every CI contains 0) | 0.022 (every CI contains 0) |
+| shift +1 s: change in mean adverse at 10 ms / 100 ms / 1 s (bps) | +0.28 / +0.37 / +0.47 | +0.35 / +0.50 / +0.64 |
+
+All checks pass. Every sanity CI at or below 1 s lies wholly below 0. Shifting by 1 s removes almost
+all of the adverse move (at 1 s, BTC goes from −0.52 to about −0.05 bps): the curve depends on the
+actual fill time, so there is no lookahead.
+
+Rows dropped because the horizon left valid data:
+
+| population | symbol | fills | 100 ms | 1 s | 10 s | 60 s |
+|---|---|---|---|---|---|---|
+| sim fills (all latencies, modes, rules) | BTC/USD | 589,516 | 4,058 | 12,924 | 47,068 | 183,905 (31%) |
+| sim fills | ETH/USD | 320,278 | 181 | 1,673 | 7,310 | 34,538 (11%) |
+| maker fills | BTC/USD | 40,982 | 343 | 1,242 | 4,084 | 14,085 (34%) |
+| maker fills | ETH/USD | 13,187 | 17 | 116 | 429 | 1,990 (15%) |
+| cancels at the touch | BTC/USD | 60,817 | 234 | 1,045 | 5,195 | 19,608 (32%) |
+| cancels at the touch | ETH/USD | 87,164 | 35 | 307 | 1,832 | 10,179 (12%) |
+
+No fill lacks `mid0`. The 60 s drops on BTC follow from the strict D4 resync rule: the median L3
+interval is 73 s (D28 OPEN). The report states this as a caveat.
+
+**The pre-fill reference and fill mechanism.** For `intercept` and `cross_arrival` fills, the book
+just before the fill message no longer has our level. `mid0` then sits beyond our price, so
+`spread_captured` is negative and `adverse` correspondingly smaller. Net PnL does not depend on `mid0`.
+This covers 67% of BTC and 90% of ETH queue-aware volume. The report states it, and shows
+`mid_with_order` in the robustness panel.
+
+**Tests**
+- `tests/test_markouts.py` (6):
+  - the sign of adverse for bid and ask fills on a rising mid;
+  - `mid0` is the state before the fill's message (§4.5 regression);
+  - a horizon past the interval is dropped and counted;
+  - the `mid_with_order` and microprice variants;
+  - placebo and drift adjustment;
+  - pre-fill volatility uses only earlier mids.
+- `tests/test_bootstrap.py` (4):
+  - autocorrelated data gets a wider interval than an i.i.d. bootstrap (§4.6 regression);
+  - weighted mean, share and determinism;
+  - a difference resamples the same blocks for both populations;
+  - arbitrary statistics and thin flags.
+
+**Open items:** none beyond D28.
