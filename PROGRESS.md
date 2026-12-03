@@ -283,3 +283,70 @@ scratch copy, against the event log, whole capture):
 
 **Open items**
 - Option (a), driving the engine from `events.parquet`, is not done (D34).
+
+## M6: shadow-order validation (quality gate)
+
+**What changed**
+- `toxicflow/shadow.py` (`ShadowRunner`) selects real orders:
+  - adds in trusted items that the event log labels `new` (fresh ID and timestamp; not a depth
+    re-entry, a re-add or a refill), that joined the touch, and that were not filled inside their
+    own message;
+  - this excludes snapshot orders, which are never adds.
+
+  Each is tracked from where it stands, using `QueueTracker` with the orders ahead of it in priority
+  order (the M5 entry point's logic) at zero latency. Tracking ends at fill, delete, amend or
+  re-queue, when the level leaves the depth, or at the end of the valid interval.
+- `scripts/shadow_validation.py` (stage `shadow`) writes `data/derived/shadow/`:
+  `shadow_results.parquet` (one row per order), `shadow_report.json` / `.md` (agreement per symbol and
+  outcome bucket, `qty_ahead` divergences, L2-estimator errors, every disagreement with a one-line
+  diagnosis) and provenance.
+- **L2-only estimators:** they see only the level's total size and the prints at its price. Cancels
+  are taken from the front, the back, or pro rata.
+- `parquet_io.content_hash` now hashes pandas' `large_string` columns with nulls and all-null
+  columns. Before this, every stage writing such a column failed after its work was done.
+  Regression test: `tests/test_parquet_io.py`.
+
+**Results (12 h, both symbols; 7 min)**
+
+2,331,676 new adds of 6,189,539; 231,483 shadow orders joined the touch.
+
+| symbol | bucket | orders | with fills | first-fill-time agreement | fill-qty agreement | false fills |
+|---|---|---|---|---|---|---|
+| BTC/USD | filled | 11,263 | 11,263 | 100.00% | 100.00% | 0 |
+| BTC/USD | partial | 2,903 | 2,903 | 100.00% | 100.00% | 0 |
+| BTC/USD | canceled | 78,321 | – | – | – | 0 |
+| BTC/USD | resting | 2,710 | – | – | – | 0 |
+| ETH/USD | filled | 3,831 | 3,831 | 100.00% | 100.00% | 0 |
+| ETH/USD | partial | 2,771 | 2,771 | 100.00% | 100.00% | 0 |
+| ETH/USD | canceled | 128,975 | – | – | – | 0 |
+| ETH/USD | resting | 709 | – | – | – | 0 |
+
+- `qty_ahead`: 1,002,387 (BTC) and 621,673 (ETH) checks, after every item touching the order's
+  level, with **0 divergences**.
+- **Gate: PASS.** 100% first-fill-time agreement on 20,768 filled orders, zero divergences, zero
+  disagreements.
+
+L2-only estimators (orders watched to an outcome):
+
+| symbol | cancels from | P(fill) estimated | P(fill) true | error | false fills | missed fills |
+|---|---|---|---|---|---|---|
+| BTC/USD | front | 19.60% | 15.32% | +4.29 pp | 5.07% | 0.03% |
+| BTC/USD | back | 7.34% | 15.32% | −7.98 pp | 0.27% | 53.59% |
+| BTC/USD | pro rata | 15.68% | 15.32% | +0.37 pp | 1.22% | 4.33% |
+| ETH/USD | front | 6.17% | 4.87% | +1.30 pp | 1.37% | 0.00% |
+| ETH/USD | back | 2.42% | 4.87% | −2.45 pp | 0.06% | 51.47% |
+| ETH/USD | pro rata | 4.99% | 4.87% | +0.12 pp | 0.37% | 4.63% |
+
+Pro rata is the best L2 assumption on fill probability. "Cancels from the back" misses about half
+the fills. When an L2 estimator does fill, its median time-to-fill error is 0 ms: the same print
+fills it.
+
+**How to read the 100%.** The truth is the event log's fill labels, which come from the same matcher
+(D29) the tracker's candidates go through. So the gate validates the book reconstruction, the
+tracker's queue position and the settlement of candidates, independently of the replay path. It
+does not validate the matcher's µs + 1 window, which M3 checks against trade volume.
+
+**Tests:** `tests/test_shadow.py` (5): selection, fills, cancels, `qty_ahead` against the book, and
+L2 estimators on synthetic tapes.
+
+**Open items:** none for the gate.

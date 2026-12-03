@@ -79,9 +79,16 @@ def _digest(h, arr: pa.Array) -> None:
         _digest(h, pc.list_flatten(arr))
     elif pa.types.is_dictionary(t):
         _digest(h, arr.dictionary_decode())
-    elif pa.types.is_string(t) or pa.types.is_binary(t):
-        filled = pa.concat_arrays([arr.fill_null("" if pa.types.is_string(t) else b"")])  # offset 0, fresh buffers
-        offsets = np.frombuffer(filled.buffers()[1], dtype=np.int32)[: len(filled) + 1]
+    elif pa.types.is_null(t):
+        pass  # all null: the type and the null bitmap above are the content
+    elif pa.types.is_string(t) or pa.types.is_binary(t) or pa.types.is_large_string(t) \
+            or pa.types.is_large_binary(t) or pa.types.is_string_view(t) or pa.types.is_binary_view(t):
+        text = pa.types.is_string(t) or pa.types.is_large_string(t) or pa.types.is_string_view(t)
+        if pa.types.is_string_view(t) or pa.types.is_binary_view(t):
+            arr = arr.cast(pa.large_string() if text else pa.large_binary())
+        filled = pa.concat_arrays([arr.fill_null("" if text else b"")])  # offset 0, fresh buffers
+        wide = pa.types.is_large_string(filled.type) or pa.types.is_large_binary(filled.type)
+        offsets = np.frombuffer(filled.buffers()[1], dtype=np.int64 if wide else np.int32)[: len(filled) + 1]
         h.update(np.diff(offsets).astype(np.int64).tobytes())
         data = filled.buffers()[2]
         if data is not None:
