@@ -276,8 +276,14 @@ def compute(data: dict) -> dict[str, pd.DataFrame]:
                                         for f in ("fill_slices", "filled_orders", "fill_rate", "censoring_rate")},
                                      "rejection_rate": v["rejection_rate"],
                                      "headline_vs_stop_share_differ": v["headline_vs_stop"]["share_differ"]}
-                                    for k, v in data["sim_summary"]["runs"].items()])
+                                    for k, v in sorted(data["sim_summary"]["runs"].items(), key=_run_order)])
     return out
+
+
+def _run_order(item) -> tuple[str, int]:
+    """Runs keyed "BTC/USD|100ms" sort by symbol, then numeric latency, whatever the summary's key order."""
+    sym, lat = item[0].split("|")
+    return sym, int(lat.removesuffix("ms"))
 
 
 def shadow_table(rep: dict) -> pd.DataFrame:

@@ -134,6 +134,19 @@ def test_same_tables_twice_and_every_population_present(tables):
     assert set(tables["curves"].query("population == 'maker'")["weighting"]) == {"volume", "per_fill", "per_event"}
 
 
+def test_sim_runs_table_order_does_not_follow_the_summary_key_order():
+    d = loaded()
+    run = next(iter(d["sim_summary"]["runs"].values()))
+    keys = [f"{s}|{lat}ms" for s in SYMS for lat in (0, 50, 100, 250)]
+    tabs = []
+    for order in (keys, sorted(keys), keys[::-1]):
+        d["sim_summary"] = {"runs": {k: run for k in order}}
+        tabs.append(study.compute(d)["sim_runs"])
+    assert list(tabs[0]["run"]) == keys
+    for t in tabs[1:]:
+        pd.testing.assert_frame_equal(t, tabs[0])
+
+
 def test_concentration_and_conditional_tables(tables):
     c = tables["concentration"]
     assert ((0 < c["share_of_fills_for_50pct"]) & (c["share_of_fills_for_50pct"] <= c["share_of_fills_for_80pct"])
