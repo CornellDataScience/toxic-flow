@@ -37,7 +37,7 @@ conservatively that still needs a team call.
 - **Decided:** the library default, the runners' `--latency-ms` default and the pipeline all use `conventions.LATENCY_NS`.
 - **Why:** review §4.7. A zero default silently disabled the post-only rejection path. Synthetic unit tests that were written for zero latency now pass `latency_ns=0` explicitly (no assertion changed); `test_config_coerces_and_defaults` asserts the new default.
 
-### D19: Provenance keys ignore non-code files
+### D19: Provenance keys ignore non-code files (superseded by D37)
 - **Decided:** `provenance.json` records the full git state, but the cache key (`provenance.key`) includes only the commit and uncommitted changes under `toxicflow/`, `scripts/`, `config/`, `pyproject.toml` and `Makefile`.
 - **Why:** editing `PROGRESS.md` or other notes must not force a 30-minute rebuild of unchanged outputs. Changes to code or config always change the key.
 
@@ -185,3 +185,14 @@ conservatively that still needs a team call.
     (`parquet_io.content_hash`), never by file bytes.
   - **Book:** the event log uses `SimL3Book`, the simulator's book, now with per-event qty ahead and
     level rank.
+
+### D37: Provenance keys code by content
+- **Decided:** a stage's provenance key covers the stage, config, input contents and `code_hash`.
+  `code_hash` is a sha256 over (path, content sha256) of every non-ignored file under `toxicflow/`,
+  `scripts/`, `config/`, `pyproject.toml` and `Makefile`, whether committed or not. The git commit,
+  branch and changed files are still written to `provenance.json`, for information only.
+- **Why:** the earlier key used the commit plus the *names* of changed code files.
+  - It missed content: the 12 h event log was written before `summary.json` gained `meta`, and it
+    still counted as current.
+  - It forced needless rebuilds: committing the same code changed the key.
+  - Keying by content fixes both problems. Docs and notes never force a rebuild.

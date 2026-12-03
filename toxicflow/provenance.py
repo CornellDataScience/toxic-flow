@@ -6,14 +6,16 @@ writes `out_dir/provenance.json` holding:
     stage       the pipeline stage / script that wrote the directory
     config      the parameter values used (plain JSON)
     inputs      name, size and sha256 of every input file (or a directory's provenance key)
-    code        git commit, branch, dirty flag and changed files
+    code        content hash of the code (`code_hash`), plus git commit, branch, dirty flag and changed files
     packages    versions of python and the libraries that shape numbers
     created_utc when it was written (volatile: excluded from `key`)
-    key         sha256 over stage + config + inputs + code commit/dirty state
+    key         sha256 over stage + config + inputs + code_hash
 
 `key` is what the pipeline compares to decide whether a stage's output is current
 (`is_current(out_dir, key)`); two runs of the same code on the same inputs with the same config
-have the same key.
+have the same key. The code enters the key by content (D37): every file under _CODE_PATHS, committed or
+not, by path and sha256. Committing changes nothing; editing any code or config file, even uncommitted,
+changes the key. Docs and notes (PROGRESS.md, ...) are outside _CODE_PATHS and never force a rebuild.
 """
 
 import hashlib
@@ -104,6 +106,34 @@ def git_state(repo: Path = REPO) -> dict:
     }
 
 
+def _code_files(repo: Path) -> list[Path]:
+    """Every non-ignored file under _CODE_PATHS (tracked or not); a filesystem walk if git is unavailable."""
+    try:
+        out = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", *_CODE_PATHS],
+                             cwd=repo, capture_output=True, text=True, timeout=30)
+        if out.returncode == 0:
+            return sorted({repo / f for f in out.stdout.splitlines() if (repo / f).is_file()})
+    except (OSError, subprocess.SubprocessError):
+        pass
+    files = set()
+    for p in _CODE_PATHS:
+        path = repo / p
+        if path.is_file():
+            files.add(path)
+        elif path.is_dir():
+            files.update(f for f in path.rglob("*") if f.is_file() and "__pycache__" not in f.parts)
+    return sorted(files)
+
+
+def code_hash(repo: Path = REPO) -> str:
+    """sha256 over (relative path, content sha256) of every code and config file: the code's identity."""
+    rows = []
+    for f in _code_files(repo):
+        st = f.stat()
+        rows.append([f.relative_to(repo).as_posix(), _sha256(str(f), st.st_size, st.st_mtime_ns)])
+    return stable_hash(rows)
+
+
 def package_versions() -> dict:
     out = {"python": platform.python_version()}
     for name in _PACKAGES:
@@ -114,15 +144,11 @@ def package_versions() -> dict:
     return out
 
 
-def provenance_key(stage: str, config, inputs: list[dict], code: dict | None = None) -> str:
-    """Identity of a stage's output. Uncommitted code changes make the key unique to that tree state
-    (the list of changed files is included), so a dirty rebuild never matches a clean one."""
-    code = code if code is not None else git_state()
-    # only changes to code and configuration can change outputs; notes and docs (PROGRESS.md, ...) can't
-    changed = [f for f in code.get("changed_files") or () if f.startswith(_CODE_PATHS)]
+def provenance_key(stage: str, config, inputs: list[dict], code_sha: str | None = None) -> str:
+    """Identity of a stage's output: stage, config, input contents and code content (code_hash)."""
     return stable_hash({"stage": stage, "config": config,
                         "inputs": [[i.get("name"), i.get("sha256") or i.get("provenance_key")] for i in inputs],
-                        "code": [code.get("commit"), changed]})
+                        "code": code_sha if code_sha is not None else code_hash()})
 
 
 def write_provenance(out_dir: Path | str, config, inputs, stage: str = "", extra: dict | None = None) -> dict:
@@ -131,10 +157,10 @@ def write_provenance(out_dir: Path | str, config, inputs, stage: str = "", extra
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = config.as_dict() if hasattr(config, "as_dict") else config
     infos = [input_info(p) for p in inputs]
-    code = git_state()
+    code = {"code_hash": code_hash(), **git_state()}
     doc = {
         "stage": stage,
-        "key": provenance_key(stage, jsonable(cfg, strict=False), infos, code),
+        "key": provenance_key(stage, jsonable(cfg, strict=False), infos, code["code_hash"]),
         "config": jsonable(cfg, strict=False),
         "inputs": infos,
         "code": code,
