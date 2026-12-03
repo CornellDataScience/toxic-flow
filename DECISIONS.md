@@ -263,3 +263,21 @@ conservatively that still needs a team call.
   conservative choice. `optimistic` would count cancels as volume that reaches us, and `pessimistic`
   would ignore plausible matches that the shadow validation (M6) confirms.
 - The `stop` rule under the same policy is a robustness variant (figure 11).
+
+### D39: Study populations and summaries
+- **Real orders that joined the back of the best level** (figure 8): maker orders whose first event
+  was a new add at the best price. Excluded: orders present in the first snapshot, refills
+  (`is_refill`) and `add_old_ts` re-adds. Their fill probability counts a first fill within the D9
+  timeout (60 s) of entry.
+- **Cancels at the touch** (figure 9): cancel-labeled deletes while the order's price was the best on
+  its side. Each is marked like a fill at its price at the cancel time.
+- **Break-even horizon:** the first horizon on the D15 grid whose volume-weighted mean net is below
+  zero, with no interpolation. The grid is reported as is.
+- **Concentration:** the cost of a fill is `max(0, -adverse(1 s)) × qty`. The Lorenz curve sorts fills
+  worst first.
+- **Conditional terciles** are computed within each symbol. A trade-size tercile uses the print size
+  that filled us, so crossing-arrival fills have no trade-size bucket.
+- **Placebo** times are the 100 ms run's decision times (the same Poisson schedule and sides). The
+  drift adjustment subtracts their mean per symbol, side and horizon.
+- **Bootstrap:** one resampling plan per symbol over the union of all populations' fill times, so
+  every comparison between populations resamples the same blocks (D14).

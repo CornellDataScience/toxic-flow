@@ -595,3 +595,123 @@ counting and against lost rows between the event log and this stage.
   reconciliation.
 
 **Open items:** none.
+
+## M10: the markout study and report
+
+**What changed**
+- `toxicflow/study.py` computes every table from the saved Parquet and JSON outputs only: no replay
+  and no raw data.
+  - **Populations (D39):**
+    - queue-aware at 100 ms (`cross_fills`), with the `stop` rule and every latency as variants;
+    - naive;
+    - real maker fills, and the subset that joined the back of the best level as new orders;
+    - cancels at the touch.
+  - **Tables:**
+    - markout curves (adverse, net, microprice, drift-adjusted, `mid_with_order`), with volume,
+      per-fill and per-event weighting for makers;
+    - the headline table;
+    - the PnL split at 100 ms, 1 s, 10 s and 60 s;
+    - distribution shares;
+    - concentration and the Lorenz curve;
+    - nine simulated and four maker conditional splits;
+    - fill rates and population differences, using joint block resampling;
+    - sim vs real (fill probability, time to fill);
+    - drops, shadow summary, L2 estimators, coverage, placebo, sim runs.
+  - Every estimate carries `n`, `blocks` and `thin`. Rerunning `study.compute` gives identical tables:
+    the same `tables_sha256` across runs, and a unit test.
+- `toxicflow/figures.py` draws the 12 figures from those tables. Every caption states the population,
+  weighting, reference price, latency and N. Thin buckets are dashed and named in the caption.
+- `scripts/make_markout_report.py` (stage `report`) runs the whole pipeline:
+  validity → event log → shadow → sim (all latencies) → makers → markouts → study → report.
+  - Each stage is skipped when its provenance matches, unless `--force`.
+  - It writes `data/reports/<run_id>/`: `report.md`, `figures/`, `tables/*.csv` (every plotted
+    number) and `provenance.json`, which includes `tables_sha256`.
+  - The BookQuery cache is the event log itself (D36), so there is no separate cache stage.
+- **`report.md` sections:**
+  - headline numbers with CIs and break-even;
+  - sim runs, data coverage and drops;
+  - shadow results;
+  - the 12 figures with captions;
+  - methods (D1–D16 as implemented, latency, placement, settlement, bootstrap, N);
+  - thin buckets and the M8 checks;
+  - caveats: one regime; 60 s drops (D28); the mechanism mix and `mid0`; `cross_fills` vs `stop`;
+    hidden liquidity; real makers' cancel selection; naive fills have no queue;
+  - OPEN decisions, parsed from `DECISIONS.md`.
+- `Makefile`: targets `report`, `report-force`, `test` and `test-realdata`. README section "The markout
+  report (`make report`)".
+- **Deleted, now replaced:**
+  - `scripts/markout_report.py`: the raw-replay recomputation, `_wmean_se`, and the old report
+    tables;
+  - `toxicflow/execsim/markout_curve.py` and `markout_plots.py`;
+  - `tests/execsim/test_markout_curve.py`. Its tests moved:
+    - the naive-fill tests → `test_simulate.py::test_naive_fill_side_price_and_window_bounds`;
+    - break-even and concentration → `test_study.py`;
+    - `mid_with_order` → `test_markouts.py`.
+
+  No `markout_curve` helper was still used, so none is kept.
+- DECISIONS D39 (study populations and summaries).
+
+**Results (12 h; study and figures 6 s once upstream stages exist)**
+
+Headline (volume-weighted, bps of `mid0`, 95% block-bootstrap CIs; simulated fills at 100 ms):
+
+| symbol | population | fills | half-spread | adverse 100 ms | adverse 1 s | adverse 10 s | net 1 s | break-even | toxic 1 s |
+|---|---|---|---|---|---|---|---|---|---|
+| BTC/USD | queue-aware (sim) | 62,064 | 0.14 | −0.38 [−0.40, −0.35] | −0.52 [−0.55, −0.48] | −0.74 [−0.81, −0.68] | −0.61 [−0.64, −0.57] | 10 ms | 56% |
+| BTC/USD | naive (sim) | 36,461 | 0.01 | −0.17 [−0.19, −0.16] | −0.22 [−0.24, −0.19] | −0.28 [−0.31, −0.24] | −0.20 [−0.23, −0.18] | 10 ms | 31% |
+| BTC/USD | real maker fills | 40,982 | 0.18 | −0.28 [−0.36, −0.22] | −0.58 [−0.75, −0.43] | −0.91 [−1.29, −0.58] | −0.40 [−0.55, −0.25] | 50 ms | 43% |
+| ETH/USD | queue-aware (sim) | 37,435 | 0.38 | −0.51 [−0.53, −0.48] | −0.68 [−0.72, −0.65] | −0.83 [−0.89, −0.77] | −0.92 [−0.96, −0.88] | 10 ms | 45% |
+| ETH/USD | naive (sim) | 32,125 | 0.03 | −0.48 [−0.52, −0.45] | −0.60 [−0.65, −0.55] | −0.69 [−0.78, −0.61] | −0.85 [−0.91, −0.79] | 10 ms | 49% |
+| ETH/USD | real maker fills | 13,187 | 0.75 | −0.37 [−0.75, −0.04] | −0.80 [−1.51, −0.19] | −1.18 [−1.87, −0.49] | −0.04 [−0.82, 0.68] | 500 ms | 41% |
+
+**Main results**
+- **Queue-aware vs naive (the OKR result).** The naive model understates adverse selection. Queue-aware
+  minus naive mean adverse, with joint block-bootstrap CIs:
+
+  | | 100 ms | 1 s | 10 s |
+  |---|---|---|---|
+  | BTC | −0.21 [−0.23, −0.19] | −0.30 [−0.33, −0.28] | −0.47 [−0.52, −0.43] |
+  | ETH | −0.02 [−0.05, 0.01] | −0.08 [−0.12, −0.04] | −0.14 [−0.20, −0.08] |
+
+  It also overstates the fill rate: BTC 85% vs 59%; ETH 75% vs 74%.
+- **Fills vs cancels.** Mean adverse after real maker fills minus after cancels at the touch:
+  - BTC: −0.60 [−0.76, −0.44] bps at 1 s;
+  - ETH: −0.76 [−1.47, −0.16] bps at 1 s.
+
+  After a cancel the mid barely moves against the cancelled order.
+- **Sim vs real.** Queue-aware minus all real maker fills is within its CI of 0 at 1 s on both
+  symbols. Real orders that joined the back of the best level fill far less often within 60 s:
+  - BTC: 13% vs 59% simulated;
+  - ETH: 4% vs 74% simulated.
+
+  When they do fill, they fill sooner (median 3.4 s vs 11.6 s on BTC). Real makers cancel; the
+  simulated order cannot.
+- **Concentration (cost at 1 s).**
+  - Queue-aware: 7% (BTC) and 15% (ETH) of fills carry half the cost.
+  - Real maker fills: 0.3% and 0.4% of fills carry half the cost. Volume weighting gives a few large
+    fills most of it.
+- **Latency.** Moving from 0 to 250 ms changes mean adverse by less than 0.01 bps at every horizon,
+  and the fill rate by under 1 pp. A simulated order waits seconds for its fill (median 7–12 s),
+  so arrival latency barely matters at this placement rule.
+- **Robustness.**
+  - The microprice reference shifts the queue-aware curve up by 0.11–0.12 (BTC) and 0.23–0.27 (ETH)
+    bps.
+  - Drift adjustment changes it by at most 0.02 bps.
+  - `mid_with_order` shifts it down by 0.11 (BTC) and 0.30 (ETH) bps.
+  - `stop` minus `cross_fills` ranges from −0.08 to +0.15 bps (100 ms to 10 s).
+  - The real-maker curve depends on weighting. Adverse at 10 s, volume / per fill / per event:
+    - BTC: −0.91 / −0.63 / −0.34 bps;
+    - ETH: −1.18 / −0.75 / −0.69 bps.
+- **No thin buckets.** Every population, split and curve point has ≥ 200 fills and ≥ 20 blocks.
+
+**Tests:** `tests/test_study.py` (5):
+- the headline equals the volume-weighted mean of the headline population;
+- break-even is the first negative-net horizon;
+- `compute` is deterministic, and every population, variant and weighting is present;
+- concentration and conditional tables, including sim-vs-real selection;
+- all 12 figures draw, with N and weighting in every caption.
+
+**Open items**
+- D28: the 60 s horizon drops 31% of BTC fills.
+- The real-maker comparison mixes cancel skill with selection. The report states it; separating
+  them needs a model of cancel decisions (next steps).
