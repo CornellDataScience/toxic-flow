@@ -476,7 +476,7 @@ uncontended figure.
   joint block resampling, and arbitrary statistics. Every estimate carries `n`, `blocks` and `thin`
   (< 200 or < 20 blocks).
 - `scripts/markouts.py` (stage `markouts`) runs on the simulated fill slices, the real maker fills
-  and the cancels. It writes `data/derived/markouts/`: the four tables, `drops.csv`, `checks.json`
+  and the cancels. It is committed with M9, because it imports the makers stage. It writes `data/derived/markouts/`: the four tables, `drops.csv`, `checks.json`
   and `provenance.json`. The stage fails if a check fails:
   - **sanity:** the volume-weighted mean adverse of headline queue-aware fills at 1 s is negative.
     The horizons ≤ 1 s are reported with CIs;
@@ -537,3 +537,61 @@ This covers 67% of BTC and 90% of ETH queue-aware volume. The report states it, 
   - arbitrary statistics and thin flags.
 
 **Open items:** none beyond D28.
+
+## M9: real maker fill population
+
+**What changed**
+- `toxicflow/makers.py` builds the three populations from the event log's valid rows (its docstring
+  documents every column):
+  - `maker_orders`: one row per order lifetime. A lifetime runs from an ID's first valid row to its
+    delete or the end of its valid interval. A re-added ID starts a new lifetime.
+    - Columns: entry time and price, `joined_best`, queue position and qty ahead at entry, original
+      size, amend count, outcome (`filled`, `partial_canceled`, `canceled`, `resting`), lifetime.
+    - Flags: `present_at_start`, `entered_as_refill` (D30), `add_old_ts`.
+  - `maker_fills`: one row per fill-labeled reduction (D29/D31).
+    - Columns: order age, qty ahead at entry, `completed`, `ambiguous` (matched only at +1 µs).
+    - Aggressive-event fields: `event_id`, `event_qty`, `event_levels`, `event_rank` (1 = first maker
+      hit), `event_makers`, `event_cleared_best`.
+    - An event is a run of prints sharing the exchange microsecond and the taker side. Kraken prints
+      one trade per maker hit.
+  - `cancels`: cancel-labeled deletes of orders at the touch, with the same context columns.
+- `scripts/build_makers.py` (stage `makers`) writes `data/derived/makers/`:
+  - the three tables;
+  - `summary.json` with counts, outcome and flag shares, and the reconciliation;
+  - `provenance.json`.
+
+  The tables sit in a stage directory, not directly under `data/derived/`, so each stage has one
+  provenance file. The stage fails if maker fill volume is more than 0.5% away from trade volume
+  minus hidden-liquidity volume.
+- The markouts stage (M8) runs on `maker_fills` and `cancels`.
+
+**Results (12 h; 37 s)**
+
+| | BTC/USD | ETH/USD |
+|---|---|---|
+| order lifetimes | 1,476,233 | 2,240,991 |
+| filled / partial then canceled / canceled / resting | 24,524 / 4,447 / 1,309,799 / 137,463 | 7,330 / 3,889 / 2,117,052 / 112,720 |
+| maker fills (fill-labeled reductions) | 40,982 | 13,187 |
+| cancels at the touch | 60,817 | 87,164 |
+| orders that joined the best | 8.2% | 7.3% |
+| orders flagged `present_at_start` / `entered_as_refill` / `add_old_ts` | 4.7% / 2.0% / 0.00007% | 0.75% / 0.76% / 0 |
+| fills: `joined_best` / `present_at_start` / `ambiguous` / `completed` | 62.9% / 13.0% / 0.95% / 59.8% | 64.9% / 3.2% / 0.74% / 55.6% |
+| fills assigned to an aggressive event | 100% | 100% |
+| events that cleared the best level | 26.3% | 43.3% |
+| trade qty | 245.846 | 4,813.752 |
+| hidden-liquidity qty | 0.468 | 15.953 |
+| maker fill qty | 245.378 | 4,797.798 |
+| reconciliation relative difference | 1e-16 | 0 |
+
+**Reconciliation passes exactly.** The fill labels and the hidden-liquidity labels come from the same
+matcher (D29), so they partition trade volume by construction. The check guards against double
+counting and against lost rows between the event log and this stage.
+
+**Tests:** `tests/test_makers.py` (2), on a synthetic event log:
+- lifetimes and outcomes: filled snapshot orders, a partial fill then cancel, a cancel without
+  fills, a resting order, `joined_best` and qty ahead at entry;
+- fills (`completed`, order age), one aggressive event with two makers (rank, levels), cancels at the
+  touch (including an order that became the touch once the level above emptied), and the
+  reconciliation.
+
+**Open items:** none.
