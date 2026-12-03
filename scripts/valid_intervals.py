@@ -46,14 +46,14 @@ def run(l3_files, public_files, out: Path, symbols=SYMBOLS, force: bool = False,
     """Build (or reuse) the validity table for these recordings. Returns it."""
     inputs = [*l3_files, *public_files]
     cfg = stage_config(symbols)
-    if not force and (out / TABLE_FILE).exists() and is_current(out, STAGE, cfg, inputs):
+    if not force and (out / TABLE_FILE).exists() and is_current(out, STAGE, cfg, inputs, code=[__file__]):
         if not quiet:
             print(f"validity: up to date in {out}", file=sys.stderr)
         return Validity.read(out)
     t0 = time.time()
     v = Validity.from_files(l3_files, public_files, symbols=symbols, gap_ns=GAP_NS)
     v.write(out)
-    write_provenance(out, cfg, inputs, stage=STAGE,
+    write_provenance(out, cfg, inputs, stage=STAGE, code=[__file__],
                      extra={"rows": len(v.table), "content_hash": v.content_hash(), "seconds": round(time.time() - t0)})
     if not quiet:
         print(f"validity: built in {time.time() - t0:.0f}s -> {out}", file=sys.stderr)

@@ -201,6 +201,20 @@ EXPOSURE_HORIZONS_S = CONFIG.exposure_horizons_s
 TOXIC_HORIZON_NS = CONFIG.toxic_horizon_ns
 
 
+def decimal_to_ticks(value: Decimal | str | float | int, precision: int) -> int:
+    """Exact conversion to an integer count of 10**-precision units.
+
+    Floats go through repr(), which is the shortest string that round-trips,
+    so 81537.4 becomes Decimal("81537.4") rather than its binary expansion.
+    Raises ValueError if the value has more decimals than `precision`.
+    """
+    d = value if isinstance(value, Decimal) else Decimal(repr(value) if isinstance(value, float) else str(value))
+    scaled = d.scaleb(precision)
+    if scaled != scaled.to_integral_value():
+        raise ValueError(f"{value} has more than {precision} decimal places")
+    return int(scaled)
+
+
 def tick_size(price_precision: int) -> Decimal:
     """10 ** -price_precision. The recorder does not store Kraken's tick_size (TODO G5, OQ-6), so the
     tick is derived from the instrument's price precision."""

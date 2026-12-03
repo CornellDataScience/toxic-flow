@@ -203,13 +203,21 @@ conservatively that still needs a team call.
 - **Why:** D5 needs the pre-message state. Several messages can share an exchange timestamp, so a
   per-timestamp series cannot express it.
 
-### D37: Provenance keys code by content
+### D37: Provenance keys code by content, per stage
 - **Decided:** a stage's provenance key covers the stage, config, input contents and `code_hash`.
-  `code_hash` is a sha256 over (path, content sha256) of every non-ignored file under `toxicflow/`,
-  `scripts/`, `config/`, `pyproject.toml` and `Makefile`, whether committed or not. The git commit,
-  branch and changed files are still written to `provenance.json`, for information only.
+  - The stage passes its script, and `code_hash` covers the script's import closure: every local module
+    it imports, found statically by `ast`. That includes imports inside functions, relative imports,
+    package `__init__` files and `scripts/` modules imported by name.
+  - `config/` and `pyproject.toml` are always included.
+  - Each file enters by path and content sha256, whether committed or not.
+  - The git commit, branch and changed files are still written to `provenance.json`, for information,
+    along with the list of files hashed (`code_files`).
 - **Why:** the earlier key used the commit plus the *names* of changed code files.
-  - It missed content: the 12 h event log was written before `summary.json` gained `meta`, and it
+  - It missed content changes: the 12 h event log was written before `summary.json` gained `meta`, and it
     still counted as current.
   - It forced needless rebuilds: committing the same code changed the key.
-  - Keying by content fixes both problems. Docs and notes never force a rebuild.
+  - A whole-repo content hash would rebuild the 15-minute validity and event-log stages after every edit
+    to markout or report code.
+  - With per-stage closures, a stage rebuilds exactly when code it runs changes.
+- To keep the event log's closure small, `decimal_to_ticks` moved from `bookquery.units` to
+  `conventions`; `units` re-exports it. The event log no longer imports the BookQuery package.

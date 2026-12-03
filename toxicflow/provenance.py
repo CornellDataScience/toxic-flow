@@ -18,6 +18,7 @@ not, by path and sha256. Committing changes nothing; editing any code or config 
 changes the key. Docs and notes (PROGRESS.md, ...) are outside _CODE_PATHS and never force a rebuild.
 """
 
+import ast
 import hashlib
 import json
 import platform
@@ -125,10 +126,83 @@ def _code_files(repo: Path) -> list[Path]:
     return sorted(files)
 
 
-def code_hash(repo: Path = REPO) -> str:
-    """sha256 over (relative path, content sha256) of every code and config file: the code's identity."""
+_ALWAYS = ("config/", "pyproject.toml")  # every stage reads the config and depends on the environment
+
+
+def _module_file(repo: Path, dotted: str) -> Path | None:
+    base = repo.joinpath(*dotted.split("."))
+    for cand in (base.with_suffix(".py"), base / "__init__.py"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _imports(repo: Path, path: Path) -> set[Path]:
+    """Local files a Python file imports (statically, anywhere in it): toxicflow modules, their package
+    __init__ files, and scripts/ modules imported by bare name."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return set()
+    rel = path.relative_to(repo).with_suffix("")
+    package = list(rel.parts[:-1]) if rel.name != "__init__" else list(rel.parts[:-1])
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                parts = package[:len(package) - node.level + 1] if node.level > 1 else package
+                mod = ".".join([*parts, *(node.module.split(".") if node.module else [])])
+            else:
+                mod = node.module or ""
+            names.add(mod)
+            names.update(f"{mod}.{a.name}" for a in node.names)  # `from pkg import module`
+    out = set()
+    for name in names:
+        if not name:
+            continue
+        if name.split(".")[0] == "toxicflow":
+            parts = name.split(".")
+            for k in range(1, len(parts) + 1):  # a package's __init__ runs before its submodules
+                f = _module_file(repo, ".".join(parts[:k]))
+                if f is not None:
+                    out.add(f)
+        else:
+            f = repo / "scripts" / f"{name.split('.')[0]}.py"
+            if f.is_file() and path.parent == repo / "scripts":
+                out.add(f)
+    return out
+
+
+def code_closure(entries, repo: Path = REPO) -> list[Path]:
+    """`entries` (files) plus every local module they import, transitively, plus config/ and pyproject.toml."""
+    repo = repo.resolve()
+    seen: set[Path] = set()
+    todo = [Path(e).resolve() for e in entries]
+    while todo:
+        f = todo.pop()
+        if f in seen or not f.is_file():
+            continue
+        seen.add(f)
+        if f.suffix == ".py":
+            todo.extend(_imports(repo, f) - seen)
+    for p in _ALWAYS:
+        path = repo / p
+        if path.is_file():
+            seen.add(path.resolve())
+        elif path.is_dir():
+            seen.update(f.resolve() for f in path.rglob("*") if f.is_file() and "__pycache__" not in f.parts)
+    return sorted(seen)
+
+
+def code_hash(repo: Path = REPO, entries=None) -> str:
+    """sha256 over (relative path, content sha256) of the code: with `entries`, the files they import
+    (code_closure, D37); without, every code and config file."""
+    repo = repo.resolve()
+    files = [f.resolve() for f in _code_files(repo)] if entries is None else code_closure(entries, repo)
     rows = []
-    for f in _code_files(repo):
+    for f in files:
         st = f.stat()
         rows.append([f.relative_to(repo).as_posix(), _sha256(str(f), st.st_size, st.st_mtime_ns)])
     return stable_hash(rows)
@@ -151,13 +225,16 @@ def provenance_key(stage: str, config, inputs: list[dict], code_sha: str | None 
                         "code": code_sha if code_sha is not None else code_hash()})
 
 
-def write_provenance(out_dir: Path | str, config, inputs, stage: str = "", extra: dict | None = None) -> dict:
-    """Write out_dir/provenance.json and return it. `inputs` are paths (files or stage directories)."""
+def write_provenance(out_dir: Path | str, config, inputs, stage: str = "", extra: dict | None = None,
+                     code=None) -> dict:
+    """Write out_dir/provenance.json and return it. `inputs` are paths (files or stage directories); `code`,
+    the stage's entry files (its script): the key then covers exactly the code they import (D37)."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = config.as_dict() if hasattr(config, "as_dict") else config
     infos = [input_info(p) for p in inputs]
-    code = {"code_hash": code_hash(), **git_state()}
+    code_files = None if code is None else [f.relative_to(REPO.resolve()).as_posix() for f in code_closure(code)]
+    code = {"code_hash": code_hash(entries=code), "code_files": code_files, **git_state()}
     doc = {
         "stage": stage,
         "key": provenance_key(stage, jsonable(cfg, strict=False), infos, code["code_hash"]),
@@ -183,10 +260,12 @@ def read_provenance(out_dir: Path | str) -> dict | None:
         return None
 
 
-def is_current(out_dir: Path | str, stage: str, config, inputs) -> bool:
-    """True if out_dir holds output of this stage for exactly these inputs, config and code."""
+def is_current(out_dir: Path | str, stage: str, config, inputs, code=None) -> bool:
+    """True if out_dir holds output of this stage for exactly these inputs, config and code (`code` as in
+    write_provenance)."""
     prov = read_provenance(out_dir)
     if prov is None:
         return False
     cfg = config.as_dict() if hasattr(config, "as_dict") else config
-    return prov.get("key") == provenance_key(stage, jsonable(cfg, strict=False), [input_info(p) for p in inputs])
+    return prov.get("key") == provenance_key(stage, jsonable(cfg, strict=False), [input_info(p) for p in inputs],
+                                             code_hash(entries=code))

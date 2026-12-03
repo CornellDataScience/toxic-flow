@@ -55,3 +55,31 @@ def test_key_follows_code_content_not_commits(tmp_path, monkeypatch):
     assert code_hash(repo) != h1  # so is a new, untracked file
     monkeypatch.setattr(prov, "code_hash", lambda repo=None: h0)
     assert provenance_key("s", {}, []) == provenance_key("s", {}, [], h0) != provenance_key("s", {}, [], h1)
+
+
+def test_stage_key_covers_only_the_code_the_stage_imports(tmp_path):
+    """D37: a stage passes its script; the key covers the local modules it imports (transitively, including
+    package __init__ files, relative imports and scripts imported by name) plus config/, nothing else."""
+    from toxicflow.provenance import code_closure
+
+    repo = tmp_path
+    (repo / "toxicflow" / "pkg").mkdir(parents=True)
+    (repo / "scripts").mkdir()
+    (repo / "config").mkdir()
+    (repo / "toxicflow" / "__init__.py").write_text("")
+    (repo / "toxicflow" / "pkg" / "__init__.py").write_text("")
+    (repo / "toxicflow" / "pkg" / "a.py").write_text("from .b import f\n")
+    (repo / "toxicflow" / "pkg" / "b.py").write_text("def f(): return 1\n")
+    (repo / "toxicflow" / "other.py").write_text("x = 1\n")
+    (repo / "scripts" / "helper.py").write_text("def g():\n    from toxicflow.pkg import a\n")
+    (repo / "scripts" / "stage.py").write_text("import helper\n")
+    (repo / "config" / "default.toml").write_text("x = 1\n")
+    entry = [repo / "scripts" / "stage.py"]
+    names = {f.relative_to(repo.resolve()).as_posix() for f in code_closure(entry, repo)}
+    assert names == {"scripts/stage.py", "scripts/helper.py", "toxicflow/__init__.py", "toxicflow/pkg/__init__.py",
+                     "toxicflow/pkg/a.py", "toxicflow/pkg/b.py", "config/default.toml"}
+    h0 = code_hash(repo, entries=entry)
+    (repo / "toxicflow" / "other.py").write_text("x = 2\n")
+    assert code_hash(repo, entries=entry) == h0  # not imported by the stage
+    (repo / "toxicflow" / "pkg" / "b.py").write_text("def f(): return 2\n")
+    assert code_hash(repo, entries=entry) != h0  # imported through a relative import, two levels down

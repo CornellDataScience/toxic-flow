@@ -14,7 +14,7 @@ from decimal import Decimal
 import numpy as np
 import pandas as pd
 
-from toxicflow.conventions import parse_ts_ns
+from toxicflow.conventions import decimal_to_ticks, parse_ts_ns  # noqa: F401  (decimal_to_ticks re-exported)
 
 TimeLike = int | np.integer | str | datetime | pd.Timestamp | np.datetime64
 TimesLike = TimeLike | Iterable[TimeLike] | np.ndarray | pd.Series | pd.DatetimeIndex
@@ -56,20 +56,6 @@ def horizon_ns(h: HorizonLike) -> int:
     if isinstance(h, (int, np.integer)):
         return int(h)
     return int(pd.Timedelta(h).value)
-
-
-def decimal_to_ticks(value: Decimal | str | float | int, precision: int) -> int:
-    """Exact conversion to an integer count of 10**-precision units.
-
-    Floats go through repr(), which is the shortest string that round-trips,
-    so 81537.4 becomes Decimal("81537.4") rather than its binary expansion.
-    Raises ValueError if the value has more decimals than `precision`.
-    """
-    d = value if isinstance(value, Decimal) else Decimal(repr(value) if isinstance(value, float) else str(value))
-    scaled = d.scaleb(precision)
-    if scaled != scaled.to_integral_value():
-        raise ValueError(f"{value} has more than {precision} decimal places")
-    return int(scaled)
 
 
 def ticks_to_decimal(ticks: int, precision: int) -> Decimal:

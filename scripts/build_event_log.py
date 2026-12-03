@@ -54,7 +54,7 @@ def run(l3_files, public_files, out: Path = DEFAULT_OUT, symbols=SYMBOLS, force:
     validity = valid_intervals.run(l3_files, public_files, validity_dir, symbols, force=False, quiet=quiet)
     inputs = [*l3_files, *public_files, validity_dir / valid_intervals.TABLE_FILE]
     cfg = stage_config(symbols)
-    if not force and (out / EVENTS_FILE).exists() and is_current(out, STAGE, cfg, inputs):
+    if not force and (out / EVENTS_FILE).exists() and is_current(out, STAGE, cfg, inputs, code=[__file__]):
         if not quiet:
             print(f"eventlog: up to date in {out}", file=sys.stderr)
         return json.loads((out / SUMMARY_FILE).read_text())
@@ -63,7 +63,7 @@ def run(l3_files, public_files, out: Path = DEFAULT_OUT, symbols=SYMBOLS, force:
     res = build(RecordingReader(files=l3_files, stream="l3", gap_ns=GAP_NS), trades, validity, out, symbols)
     summary = res["summary"]
     rows = {s: v["rows"]["events"] for s, v in summary["symbols"].items()}
-    write_provenance(out, cfg, inputs, stage=STAGE, extra={"rows": rows, "content_hash": summary["content_hash"],
+    write_provenance(out, cfg, inputs, stage=STAGE, code=[__file__], extra={"rows": rows, "content_hash": summary["content_hash"],
                                                            "seconds": round(time.time() - t0)})
     if not quiet:
         print(f"eventlog: built in {time.time() - t0:.0f}s -> {out}", file=sys.stderr)

@@ -84,8 +84,7 @@ from pathlib import Path
 
 import pyarrow as pa
 
-from toxicflow.bookquery.units import decimal_to_ticks
-from toxicflow.conventions import ASK, BID, MS, S, US
+from toxicflow.conventions import ASK, BID, MS, S, US, decimal_to_ticks
 from toxicflow.conventions import parse_ts_ns as _parse_ts_ns
 from toxicflow.execsim.models import Evidence
 from toxicflow.execsim.reader import KIND_META, KIND_MSG, StreamRecord
