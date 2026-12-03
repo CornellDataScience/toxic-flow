@@ -16,6 +16,11 @@ writes `out_dir/provenance.json` holding:
 have the same key. The code enters the key by content (D37): every file under _CODE_PATHS, committed or
 not, by path and sha256. Committing changes nothing; editing any code or config file, even uncommitted,
 changes the key. Docs and notes (PROGRESS.md, ...) are outside _CODE_PATHS and never force a rebuild.
+
+The key is written when a stage finishes, but the stage ran the code it imported when it started. If a file in
+the stage's closure changed while it ran, the hash at the end would describe code the stage never ran, and the
+stale output would look current. write_provenance then writes `stale_code` and a key that never matches, so the
+next run rebuilds.
 """
 
 import ast
@@ -23,6 +28,8 @@ import hashlib
 import json
 import platform
 import subprocess
+import sys
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
@@ -34,6 +41,7 @@ REPO = Path(__file__).resolve().parents[1]
 FILENAME = "provenance.json"
 _PACKAGES = ("numpy", "pandas", "pyarrow", "sortedcontainers", "matplotlib")
 _CODE_PATHS = ("toxicflow/", "scripts/", "config/", "pyproject.toml", "Makefile")
+_STARTED_NS = time.time_ns()  # every stage imports this module before it runs: its code is as of about now
 
 
 def jsonable(v, strict: bool = True):
@@ -234,20 +242,33 @@ def write_provenance(out_dir: Path | str, config, inputs, stage: str = "", extra
     cfg = config.as_dict() if hasattr(config, "as_dict") else config
     infos = [input_info(p) for p in inputs]
     code_files = None if code is None else [f.relative_to(REPO.resolve()).as_posix() for f in code_closure(code)]
+    stale = [] if code is None else changed_since_start(code_closure(code))
     code = {"code_hash": code_hash(entries=code), "code_files": code_files, **git_state()}
+    key = provenance_key(stage, jsonable(cfg, strict=False), infos, code["code_hash"])
+    if stale:
+        print(f"provenance: {', '.join(stale)} changed while stage {stage!r} ran; its output is marked stale and the "
+              "next run rebuilds it", file=sys.stderr)
     doc = {
         "stage": stage,
-        "key": provenance_key(stage, jsonable(cfg, strict=False), infos, code["code_hash"]),
+        "key": f"stale:{key}" if stale else key,
         "config": jsonable(cfg, strict=False),
         "inputs": infos,
         "code": code,
         "packages": package_versions(),
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+    if stale:
+        doc["stale_code"] = stale
     if extra:
         doc["extra"] = jsonable(extra, strict=False)
     (out_dir / FILENAME).write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return doc
+
+
+def changed_since_start(files) -> list[str]:
+    """Repo-relative paths of `files` modified after this process loaded its code (_STARTED_NS)."""
+    root = REPO.resolve()
+    return [Path(f).resolve().relative_to(root).as_posix() for f in files if Path(f).stat().st_mtime_ns > _STARTED_NS]
 
 
 def read_provenance(out_dir: Path | str) -> dict | None:

@@ -83,3 +83,19 @@ def test_stage_key_covers_only_the_code_the_stage_imports(tmp_path):
     assert code_hash(repo, entries=entry) == h0  # not imported by the stage
     (repo / "toxicflow" / "pkg" / "b.py").write_text("def f(): return 2\n")
     assert code_hash(repo, entries=entry) != h0  # imported through a relative import, two levels down
+
+
+def test_code_edited_while_a_stage_runs_marks_its_output_stale(tmp_path, monkeypatch):
+    """A stage runs the code it imported at start but writes provenance at the end. If its code changed in between,
+    the end-of-run hash describes code that never ran: the key must not match, so the next run rebuilds."""
+    import toxicflow.provenance as prov
+    from toxicflow.provenance import REPO
+
+    entry = [REPO / "scripts" / "simulate.py"]
+    write_provenance(tmp_path / "fresh", {}, [], stage="s", code=entry)
+    assert is_current(tmp_path / "fresh", "s", {}, [], code=entry)
+    newest = max(f.stat().st_mtime_ns for f in prov.code_closure(entry))
+    monkeypatch.setattr(prov, "_STARTED_NS", newest - 1)  # the stage started just before its newest file was saved
+    doc = write_provenance(tmp_path / "edited", {}, [], stage="s", code=entry)
+    assert doc["stale_code"] and doc["key"].startswith("stale:")
+    assert not is_current(tmp_path / "edited", "s", {}, [], code=entry)

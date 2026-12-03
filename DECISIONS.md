@@ -251,6 +251,15 @@ conservatively that still needs a team call.
   - With per-stage closures, a stage rebuilds exactly when code it runs changes.
 - To keep the event log's closure small, `decimal_to_ticks` moved from `bookquery.units` to
   `conventions`; `units` re-exports it. The event log no longer imports the BookQuery package.
+- **Edits during a run (added in M10).** The key is written when a stage finishes, but the stage runs
+  the code it imported at start.
+  - The first full `make report` showed the gap. `scripts/make_markout_report.py` was saved 19 s after the
+    run started. The report then ran the older code but recorded the newer file's hash, and its
+    `report.md` lacked the mechanism caveats while counting as current.
+  - Now `write_provenance` compares each closure file's mtime with the time the process loaded
+    `provenance`. If any file is newer, it writes `stale_code` and a key prefixed `stale:`, which never
+    matches, so the next run rebuilds the stage.
+  - This is conservative: touching a file without changing it also forces a rebuild.
 
 ### D38: The headline queue-aware policy is `balanced` with trade evidence
 - **Decided:** simulated queue-aware fills are settled with `settle(order, "balanced", with_trades=True,
