@@ -715,3 +715,102 @@ Headline (volume-weighted, bps of `mid0`, 95% block-bootstrap CIs; simulated fil
 - D28: the 60 s horizon drops 31% of BTC fills.
 - The real-maker comparison mixes cancel skill with selection. The report states it; separating
   them needs a model of cancel decisions (next steps).
+
+## Final: status, headline numbers, open decisions, next steps
+
+**Definition of done**
+
+| item | status |
+|---|---|
+| `pytest` (fast) | 474 passed, 22 skipped (20 s) |
+| `pytest --realdata` | 496 passed, 0 skipped (26 min 40 s, on the clean-run outputs) |
+| One validity module | `toxicflow/validity.py` (M2) |
+| One trade-attribution matcher | `toxicflow/execsim/trades.py::Attributor` (D29) |
+| One book layer | BookQuery over the event log (M4, D36); the simulator's `SimL3Book` is checked against it at every arrival and fill (M5 parity) |
+| Duplicates the review listed | deleted (M2–M4, M8, M10) |
+| Shadow gate | **PASS**: 100% first-fill-time agreement on 20,768 filled real orders, 0 `qty_ahead` divergences (M6) |
+| 100 ms queue-aware fills | 25,048 (BTC) and 31,452 (ETH) filled orders, invariants asserted on every order (M7) |
+| `make report` from clean `data/derived`, `data/sim`, `data/reports` | **PASS.** From empty directories: 9,711 s wall (2 h 42 min); `/usr/bin/time` max RSS 14.4 GiB. Stages: validity 381 s, event log 433 s, shadow 397 s, sim 8,431 s (all four latencies in parallel), makers 32 s, markouts 28 s, report 6 s. Outputs are byte-identical to the earlier run: sim `orders` `7f14d05a…` and `fill_slices` `f196daa4…`, the markouts and makers files, and the report `tables_sha256` `bb5f9f0e…`. `figures.py` was edited while that run was going, so the provenance guard marked the report stale, and the next `make report` rebuilt only the report (6 s) |
+| Provenance in every output directory | validity, eventlog, shadow, sim, makers, markouts, report |
+
+Checking the end-to-end runs found two pipeline problems, both fixed with regression tests:
+- A stage whose code changed while it ran recorded the new code's key, so its old output looked current; the first `report.md` lacked the mechanism caveats (`add4e04`; D37 addendum).
+- The `sim_runs` table followed `summary.json` key order, so the report's `tables_sha256` depended on how that file was written (`ebb4422`).
+
+Regression tests for the review's correctness findings:
+
+| finding | test |
+|---|---|
+| §4.1 trade-matching anchor | `tests/test_eventlog.py::test_old_order_timestamp_still_matches_its_trade` |
+| §4.2 re-entry rule (evidence-based) | `tests/test_eventlog.py::test_structural_reentry_and_old_timestamp_adds`; `tests/execsim/test_execsim_scenarios_m5.py` (re-entry next to our level) |
+| §4.3 snapshot-required validity | `tests/test_validity.py::test_gap_followed_by_updates_without_a_snapshot_stays_invalid`, `test_updates_before_the_first_snapshot_are_not_valid`, `test_exchange_time_going_backwards_breaks` |
+| §4.5 headline mid at fill time | `tests/test_markouts.py::test_mid0_is_the_state_before_the_fills_message` |
+| §4.6 bootstrap CIs | `tests/test_bootstrap.py::test_autocorrelated_data_gets_a_wider_interval_than_iid` |
+| §4.7 latency default | `tests/execsim/test_execsim_support.py::test_config_coerces_and_defaults` (100 ms) |
+| §4.8 settlement default | `tests/execsim/test_execsim_crossing.py` and `test_execsim_metrics.py` (`stop` is the default) |
+
+**Headline numbers** (from `data/reports/poisson_20261018_2000ms/report.md`; volume-weighted, bps of the
+pre-fill mid, 95% block-bootstrap CIs; simulated fills at 100 ms, queue-aware settled with `cross_fills`)
+
+| symbol | population | fills | half-spread (bps) | adverse 100ms | adverse 1s | adverse 10s | net 100ms | net 1s | net 10s | break-even | toxic share 1s | thin |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| BTC/USD | queue-aware (sim) | 62,064 | 0.14 [0.14, 0.15] | -0.38 [-0.40, -0.35] | -0.52 [-0.55, -0.48] | -0.74 [-0.81, -0.68] | -0.46 [-0.49, -0.44] | -0.61 [-0.64, -0.57] | -0.83 [-0.90, -0.77] | 10ms | 56.4% [54.1%, 58.8%] |  |
+| BTC/USD | naive (sim) | 36,461 | 0.01 [0.01, 0.01] | -0.17 [-0.19, -0.16] | -0.22 [-0.24, -0.19] | -0.28 [-0.31, -0.24] | -0.16 [-0.18, -0.14] | -0.20 [-0.23, -0.18] | -0.26 [-0.30, -0.23] | 10ms | 31.1% [28.8%, 33.5%] |  |
+| BTC/USD | real maker fills | 40,982 | 0.18 [0.12, 0.24] | -0.28 [-0.36, -0.22] | -0.58 [-0.75, -0.43] | -0.91 [-1.29, -0.58] | -0.10 [-0.19, -0.01] | -0.40 [-0.55, -0.25] | -0.74 [-1.14, -0.40] | 50ms | 43.3% [36.5%, 50.1%] |  |
+| ETH/USD | queue-aware (sim) | 37,435 | 0.38 [0.36, 0.39] | -0.51 [-0.53, -0.48] | -0.68 [-0.72, -0.65] | -0.83 [-0.89, -0.77] | -0.74 [-0.77, -0.71] | -0.92 [-0.96, -0.88] | -1.07 [-1.13, -1.01] | 10ms | 45.1% [43.4%, 46.7%] |  |
+| ETH/USD | naive (sim) | 32,125 | 0.03 [0.03, 0.03] | -0.48 [-0.52, -0.45] | -0.60 [-0.65, -0.55] | -0.69 [-0.78, -0.61] | -0.73 [-0.78, -0.68] | -0.85 [-0.91, -0.79] | -0.95 [-1.04, -0.85] | 10ms | 49.4% [47.0%, 51.9%] |  |
+| ETH/USD | real maker fills | 13,187 | 0.75 [0.48, 1.00] | -0.37 [-0.75, -0.04] | -0.80 [-1.51, -0.19] | -1.18 [-1.87, -0.49] | 0.38 [-0.19, 0.88] | -0.04 [-0.82, 0.68] | -0.40 [-1.16, 0.37] | 500ms | 40.5% [29.8%, 52.5%] |  |
+
+Read with the report's caveats.
+- Queue-aware `mid0` is the book before the fill message. For 67% (BTC) and 90% (ETH) of queue-aware
+  volume, that book has already lost our level (`intercept` and `cross_arrival` fills), so
+  spread captured is negative and adverse correspondingly smaller. Net does not depend on it.
+- `cross_fills` and `stop` settle 53% (BTC) and 86% (ETH) of filled orders differently.
+- One 12 h regime.
+
+**OPEN decisions**
+- **D28.** D4 compares every snapshot level when deciding whether a resync is continuous. A top-10
+  variant was measured but not adopted. The strict rule gives BTC a median valid interval of 73 s, so
+  31% of BTC simulated fills have no 60 s markout.
+
+**Branches that look safe to archive** (listed only; nothing was deleted)
+- `queue` / `origin/queue` (`546ba51`): its commits were rebased into `main`
+  (`29f8393`, `3964e47`, `e6eff2a`).
+- `feature/markout-curves` / `origin/feature/markout-curves` (`5689296`): identical to `main`.
+- `origin/collector` (`b68d592`): initial commit only; an ancestor of `main`.
+- `origin/implementation` (`8dec6ca`): float-based starter code tested on synthetic data and superseded
+  by `execsim`. Its one unique item is a placeholder `label_toxic` (relevant to Task 11).
+
+This branch (`fix/markout-pipeline`, 15 commits on `main`) is not pushed or merged.
+
+**Next steps toward Phase 3**
+1. **More data first.** Restart the collector on current code under a supervisor (review item A). Add a
+   second-venue BBO + trades collector (item B); it cannot be backfilled. Twelve hours is one
+   regime, and the real-maker CIs are wide (ETH net at 1 s spans −0.82 to +0.68 bps).
+2. **Settle D28** with more data. A tolerant continuity rule (top-N levels) would lengthen BTC valid
+   intervals and recover the 60 s horizon. Measure how often it would bridge a real desync before
+   adopting it.
+3. **Task 11 spec** (a document, before any feature code):
+   - **Feature time:** fill time minus cancel latency.
+   - **Label:** this study supports a binary toxic label at 1 s (adverse < −half-spread, D13). The
+     queue-aware toxic share is 45–56% and break-even is at 10 ms, so the label is not rare.
+     Alternatively, regress on `adverse(1 s)`.
+   - **Population:** queue-aware simulated fills are the target the strategy faces. Real maker fills
+     are a selected population: they carry cancel skill.
+4. **Task 12 features on BookQuery**, with a leakage-perturbation test. The conditional figures point
+   to features with signal:
+   - spread at the fill (1 tick vs more);
+   - whether the fill cleared the level;
+   - aggressive trade size;
+   - queue ahead;
+   - the fill mechanism (crossing arrivals vs prints at our level).
+
+   Pre-fill volatility shows little separation on 12 h.
+5. **Task 13 evaluation:**
+   - baseline on spread and volatility only;
+   - walk-forward splits with an embargo of at least the label horizon;
+   - the block bootstrap here (D14) for the CIs.
+6. **Strategy implications to test once there is more data:**
+   - cancel-on-signal, because fills vs cancels differ by 0.6–0.8 bps at 1 s;
+   - the crossing rule's effect (`cross_fills` vs `stop`), which dominates ETH;
+   - a placement rule other than join-best (latency barely matters under join-best).
