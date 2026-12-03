@@ -248,3 +248,38 @@ scratch copy, against the event log, whole capture):
 
   Both symbols fit in one process on the 24 GB machine, so this is left as is. The fix, if needed:
   replay from the numpy columns in chunks.
+
+## M5: queue engine completion; one book under the simulator
+
+**What changed**
+- **Settlement default (§4.8, D10, D35).** `execution.settle`, `metrics.analyze` and every runner
+  entry point now default to `stop`, the conservative bound. The headline D10 rule is the new cross
+  rule `cross_fills`: an order arriving at or through our resting price fills us up to its own
+  quantity, under every policy. After that item nothing more is observed. Reports show `stop` next
+  to it.
+- **Scenario tests** (`tests/execsim/test_execsim_scenarios_m5.py`, 4 tests):
+  - a depth re-entry that lands next to our level and at our price, with its old timestamp: none of
+    it is ahead of us, nothing is a fill, and the tracker still matches the book;
+  - a print at our price with no visible resting level: not a queue-aware fill (D33), but a naive one;
+  - alone at the level, then a crossing arrival, under `cross_fills` (filled up to the arrival's size)
+    and `stop` (unfilled, stopped);
+  - a print explained by a visible reduction is attributed.
+- **One book (D34, option b).** execsim keeps `SimL3Book`, on the shared validity table (M2) and the
+  shared matcher (D29). `test_execsim_bookquery_parity.py` (realdata) replays hours 03–04 through
+  `HistoricalReplayEngine` with join-best and quote-deeper orders. At every order arrival and every
+  fill candidate, it asserts that the best bid, the best ask, and the full queue at our level
+  (order IDs and sizes, in priority order) equal BookQuery's.
+- **Real-order tracker for M6.** `QueueTracker.for_real_order(bq, order_id, side, price, t)` stands
+  where a real resting order stands, from `BookQuery.queue_at`.
+- Three tests encoded the old `ignore` default (crossing, metrics, trades). They now assert the
+  `stop` default, or pass `cross_rule="ignore"` where the behavior under test is `ignore`'s, and
+  they add `cross_fills` cases. No assertion was dropped.
+
+**Tests**
+- Fast suite passes.
+- Realdata parity: **passes for both symbols**. The first version placed a pair of orders every 0.5 s
+  with a 60 s horizon and took 5.5 h. It now places one per side every 2 s with a 10 s horizon. It
+  still checks every arrival and every fill, with at least 5,000 arrivals and 500 fills per symbol.
+
+**Open items**
+- Option (a), driving the engine from `events.parquet`, is not done (D34).

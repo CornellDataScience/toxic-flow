@@ -39,16 +39,17 @@ FillRecorder(attribution):
               optimistic >= L3_CROSS_ARRIVAL; TRADE_ABSENT (an unmatched reduction while the
               trade feed is healthy) never counts
 
-Crossing rules (analyze(cross_rule=...), execution.CROSS_RULES); one replay supports all three.
+Crossing rules (analyze(cross_rule=...), execution.CROSS_RULES); one replay supports all of them.
 An order is crossed when an opposite-side order comes to rest at or through its price before
-inserted + H. Under `stop` (and under `fill_at_cross` for the policies that do not accept a
+inserted + H. Under `stop` and `cross_fills` (and under `fill_at_cross` for the policies that do not accept a
 crossing arrival) a crossed order that was not complete by then is `resolved_by_cross`: per
 policy it is treated exactly like a censored order (outcome unknown, never a non-fill, removed
 from the point-estimate denominators, censored at the crossing time in Kaplan-Meier) but is
 counted separately (crossed_unfilled), because it is a property of the market path, not of data
 quality. Crossing is related to the outcome (it happens when the price moves through us), so
-read fill_given_placed together with its lower and upper bounds. The library default is
-`ignore` (the earlier behaviour); reports and the runner default to REPORTING_CROSS_RULE.
+read fill_given_placed together with its lower and upper bounds. The library default is `stop`
+(DEFAULT_CROSS_RULE, D10); `cross_fills` (the D10 headline) first counts the crossing arrival as a
+fill up to its own quantity, under every policy.
 """
 
 import bisect
@@ -62,7 +63,7 @@ from pathlib import Path
 from toxicflow.validity import Validity
 
 from .config import SimConfig
-from .execution import CROSS_RULES, POLICY_NAMES, FillRecorder, PolicyOutcome, settle
+from .execution import CROSS_RULES, DEFAULT_CROSS_RULE, POLICY_NAMES, FillRecorder, PolicyOutcome, settle
 from .markouts import (DEFAULT_MARKOUT_HORIZONS_NS, MidSample, drift_bps, edge_bps, sample_mids, signed_markout_bps,
                        view_mid)
 from .models import EndReason, Evidence, EvidencePart, Mechanism, PlacementRequest, Side, SkipReason
@@ -338,7 +339,7 @@ class EvaluationReport:
     evidence_mode: str = "l3_only"
     evidence: dict[str, EvidenceStats] = field(default_factory=dict)
     attribution: dict | None = None  # TradeAttribution.stats (recording-wide), when supplied
-    cross_rule: str = "ignore"
+    cross_rule: str = DEFAULT_CROSS_RULE
 
 
 # --- analysis ----------------------------------------------------------------------------------------------------
@@ -349,7 +350,7 @@ def evaluate(cfg: SimConfig, strategies: Sequence[OrderPlacementStrategy], sched
              markout_horizons_ns: Sequence[int] = DEFAULT_MARKOUT_HORIZONS_NS,
              policies: Sequence[str] = POLICY_NAMES, trade_files: Sequence[Path] | None = None,
              evidence: str = "l3_only", tolerance: MatchTolerance = DEFAULT_TOLERANCE,
-             cross_rule: str = "ignore") -> tuple[ReplayResult, EvaluationReport]:
+             cross_rule: str = DEFAULT_CROSS_RULE) -> tuple[ReplayResult, EvaluationReport]:
     """Replay with fill recording, sample the mids the markouts need (second pass), and analyze.
 
     evidence='trades' needs `trade_files` (public-stream recordings covering the same hours).
@@ -366,7 +367,7 @@ def evaluate_modes(cfg: SimConfig, strategies: Sequence[OrderPlacementStrategy],
                    markout_horizons_ns: Sequence[int] = DEFAULT_MARKOUT_HORIZONS_NS,
                    policies: Sequence[str] = POLICY_NAMES, trade_files: Sequence[Path] | None = None,
                    tolerance: MatchTolerance = DEFAULT_TOLERANCE, modes: Sequence[str] | None = None,
-                   cross_rule: str = "ignore", validity: Validity | None = None,
+                   cross_rule: str = DEFAULT_CROSS_RULE, validity: Validity | None = None,
                    ) -> tuple[ReplayResult, dict[str, EvaluationReport]]:
     """One replay, one mid-sampling pass, one report per evidence mode (default: 'l3_only', plus
     'trades' when `trade_files` are given), so the two modes are compared on identical orders."""
@@ -394,7 +395,7 @@ def required_mid_times(result: ReplayResult, cfg: SimConfig, horizon_ns: int | N
                        markout_horizons_ns: Sequence[int] = DEFAULT_MARKOUT_HORIZONS_NS,
                        policies: Sequence[str] = POLICY_NAMES,
                        evidence: str | Sequence[str] = "l3_only",
-                       cross_rule: str | Sequence[str] = "ignore") -> set[tuple[str, int]]:
+                       cross_rule: str | Sequence[str] = DEFAULT_CROSS_RULE) -> set[tuple[str, int]]:
     """(symbol, ts) pairs analyze() needs mids for: every settled fill + D (in each evidence mode
     and under each crossing rule given), and every eligible request T + D."""
     times: set[tuple[str, int]] = set()
@@ -411,7 +412,7 @@ def required_mid_times(result: ReplayResult, cfg: SimConfig, horizon_ns: int | N
 def analyze(result: ReplayResult, cfg: SimConfig, mids: dict[tuple[str, int], MidSample] | None = None,
             horizon_ns: int | None = None, markout_horizons_ns: Sequence[int] = DEFAULT_MARKOUT_HORIZONS_NS,
             policies: Sequence[str] = POLICY_NAMES, strategies: Sequence[str] | None = None,
-            evidence: str = "l3_only", attribution=None, cross_rule: str = "ignore") -> EvaluationReport:
+            evidence: str = "l3_only", attribution=None, cross_rule: str = DEFAULT_CROSS_RULE) -> EvaluationReport:
     """Metrics for every strategy in `result` at analysis horizon H = `horizon_ns` (default: the run's).
 
     `result` must come from a replay with FillRecorder as `on_reach` (with a TradeAttribution for
@@ -528,7 +529,7 @@ def _coverage_break(breaks, start: int, stop: int) -> str | None:
 
 
 def _order_obs(rec, r: RequestObs, H: int, policies: Sequence[str], with_trades: bool,
-               cross_rule: str = "ignore") -> OrderObs:
+               cross_rule: str = DEFAULT_CROSS_RULE) -> OrderObs:
     eligible = r.status == ELIGIBLE
     if isinstance(rec, SkipRecord):  # SkipRecord: strategy skip (or the data gate for every strategy)
         return OrderObs(r.request, rec.strategy, eligible, SKIPPED, rec.reason)
@@ -888,6 +889,8 @@ def format_report(report: EvaluationReport, markout_horizons_ns: Sequence[int] |
         "stop": "Cross rule stop: nothing after an order's crossing item counts; its outcome is unknown, not a non-fill.",
         "fill_at_cross": "Cross rule fill_at_cross: optimistic counts the crossing arrival and what follows; "
                          "conservative and balanced stop at the crossing.",
+        "cross_fills": "Cross rule cross_fills (D10 headline): a crossing arrival fills the order up to the "
+                       "arrival's quantity under every policy; nothing after that item counts.",
     }[report.cross_rule]
     lines += ["", "Markouts in bps vs the fill price, positive = favorable. Descriptive only: no significance "
               f"or profitability claim. {caveat}", cross_note,

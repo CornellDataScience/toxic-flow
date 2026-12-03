@@ -397,7 +397,9 @@ def test_cross_arrival_keeps_its_l3_label(tmp_path):
     result, _, _ = run(tmp_path, tape, Public(), schedule=[req(5)], strategies=[ImproveQuoteStrategy()])
     (o,) = result.orders
     assert [[(p.evidence, p.qty) for p in c.attribution] for c in o.fills] == [[(CROSS, D("0.2"))]]
-    assert settle(o, "optimistic", with_trades=True).filled_qty == D("0.2")
+    # a rule that counts the arrival: legacy `ignore`, and the D10 headline under any policy
+    assert settle(o, "optimistic", with_trades=True, cross_rule="ignore").filled_qty == D("0.2")
+    assert settle(o, "conservative", with_trades=True, cross_rule="cross_fills").filled_qty == D("0.2")
     assert settle(o, "balanced", with_trades=True).filled_qty == 0
 
 

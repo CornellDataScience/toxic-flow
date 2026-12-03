@@ -42,13 +42,18 @@ the same way whatever the rule; the rule only chooses which of them settlement m
                     remainder resting, as in `ignore`. A policy that does not accept it
                     (conservative, balanced) cannot say what happened at the crossing and stops
                     there, as in `stop`.
+    cross_fills     D10 headline: we were resting at the front of our price, so an order arriving
+                    at or through it would have traded with us. The crossing arrival fills us up to
+                    the arrival's quantity under EVERY policy (whatever its evidence rank); after
+                    that item nothing more is observed, as in `stop`, and an order still incomplete
+                    is `resolved_by_cross`.
 
 Candidates from the crossing item itself still count under every rule: an aggressive order that
 sweeps our level and rests its remainder produces the fills and the crossing in one item.
 Under every rule conservative <= balanced <= optimistic, because each policy applies a rank
 threshold to a candidate set that only grows from conservative to optimistic.
-REPORTING_CROSS_RULE is what the runner and reports default to; settle() itself defaults to
-`ignore` so existing callers and stored results keep their meaning.
+settle() and metrics.analyze() default to `stop` (DEFAULT_CROSS_RULE), the conservative bound;
+HEADLINE_CROSS_RULE (`cross_fills`) is the D10 headline, and reports show both.
 """
 
 from dataclasses import dataclass
@@ -76,10 +81,12 @@ POLICIES = {
 }
 POLICY_NAMES = tuple(POLICIES)  # lower bound first
 
-CROSS_RULES = ("ignore", "stop", "fill_at_cross")
-# Headline default: `stop` asserts nothing about what happened at a crossing. `fill_at_cross`
-# gives the same conservative and balanced numbers and differs only in optimistic.
-REPORTING_CROSS_RULE = "stop"
+CROSS_RULES = ("ignore", "stop", "fill_at_cross", "cross_fills")
+# Library default (D10, review §4.8): `stop` asserts nothing about what happened at a crossing.
+DEFAULT_CROSS_RULE = "stop"
+REPORTING_CROSS_RULE = DEFAULT_CROSS_RULE  # the conservative bound shown next to the headline
+# The D10 headline: a crossing arrival fills us up to its own quantity.
+HEADLINE_CROSS_RULE = "cross_fills"
 
 
 def l3_evidence(mechanism: Mechanism, event_kind: str) -> Evidence:
@@ -151,7 +158,7 @@ class PolicyOutcome:
 
 
 def settle(order: SimulatedOrder, policy: str | Policy, until_ns: int | None = None,
-           with_trades: bool = False, cross_rule: str = "ignore") -> PolicyOutcome:
+           with_trades: bool = False, cross_rule: str = DEFAULT_CROSS_RULE) -> PolicyOutcome:
     """Cumulative fill of `order` under `policy` from candidates with ts < until_ns (§6.6).
 
     `until_ns` defaults to the order's expiry; candidates are only ever logged
@@ -177,15 +184,22 @@ def settle(order: SimulatedOrder, policy: str | Policy, until_ns: int | None = N
         if cross is not None and cross.ts_ns < cutoff:
             cross_ts = cross.ts_ns
             accepts_crossing = min_rank is not None and min_rank <= Evidence.L3_CROSS_ARRIVAL
-            stops = cross_rule == "stop" or (cross_rule == "fill_at_cross" and not accepts_crossing)
-    if min_rank is not None and order.inserted_ts is not None:
+            stops = cross_rule in ("stop", "cross_fills") or (cross_rule == "fill_at_cross" and not accepts_crossing)
+    headline = cross_rule == "cross_fills"
+    if (min_rank is not None or headline) and order.inserted_ts is not None:
         # candidates are appended in stream order; the stable sort only guards hand-built orders
         for c in sorted(order.fills, key=lambda f: f.ts_ns):
             if c.ts_ns >= cutoff:
                 continue
-            if stops and (c.ts_ns > cross_ts or c.mechanism is Mechanism.CROSS_ARRIVAL):
+            crossing = c.mechanism is Mechanism.CROSS_ARRIVAL
+            if stops and (c.ts_ns > cross_ts or (crossing and not headline)):
                 continue  # beyond what this policy observes of a crossed order
-            slices = _qualifying(c, min_rank, with_trades)
+            if crossing and headline:  # D10: the arrival trades with us, whatever the policy's threshold
+                slices = [EvidencePart(c.qty, Evidence.L3_CROSS_ARRIVAL, c.trade_ids)]
+            elif min_rank is None:
+                continue
+            else:
+                slices = _qualifying(c, min_rank, with_trades)
             usable = sum((p.qty for p in slices), Decimal(0))
             if usable <= 0:
                 continue

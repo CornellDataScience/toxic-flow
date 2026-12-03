@@ -574,6 +574,20 @@ def test_real_recv_clock(books):
     assert len(bq.trades_between(t, t + 10**10)) == ((tr["ts_recv"] > t) & (tr["ts_recv"] <= t + 10**10)).sum()
 
 
+def test_queue_tracker_for_a_real_order(bq):
+    """M5: a QueueTracker placed where a real order stands, from BookQuery.queue_at."""
+    from toxicflow.execsim.models import Side
+    from toxicflow.execsim.queue_tracker import QueueTracker
+    t = QueueTracker.for_real_order(bq, "B", Side.BUY, D("100.0"), 20)
+    assert list(t.ahead_ids.items()) == [("A", D(2))] and t.ahead_qty == D(2)
+    front = QueueTracker.for_real_order(bq, "A", Side.BUY, D("100.0"), 20)
+    assert front.at_front
+    with pytest.raises(LookupError):
+        QueueTracker.for_real_order(bq, "C", Side.BUY, D("100.0"), 20)  # C rests at 99.5
+    with pytest.raises(LookupError):
+        QueueTracker.for_real_order(bq, "A", Side.BUY, D("100.0"), 5)  # before any valid data
+
+
 def test_book_after_a_message_ignores_later_messages_with_the_same_time():
     bq = _two_messages_same_ts()
     after1 = bq.book_after(1)  # bid side emptied, msg 2 (same ts) not applied

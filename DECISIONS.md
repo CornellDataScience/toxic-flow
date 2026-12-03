@@ -186,6 +186,36 @@ conservatively that still needs a team call.
   - **Book:** the event log uses `SimL3Book`, the simulator's book, now with per-event qty ahead and
     level rank.
 
+### D33: A print with no visible reduction is not a queue-aware fill
+- **Decided:**
+  - **Queue-aware fills** come only from L3 reductions that reach the order (and, under D10, crossing
+    arrivals). A trade printed at our price with no visible resting order there (hidden or iceberg
+    liquidity) does not fill a queue-aware order, even one alone at the level.
+  - **Naive model** (D11): fills on any such print.
+- **Why:** Kraken gives displayed size priority over hidden size, so such a print may well have filled
+  us. But nothing in the L3 data shows how much of it was ours, so the queue-aware model stays
+  conservative. The event log reports the hidden-liquidity share; the simulator reports how many
+  of its resting orders saw such a print (M7).
+
+### D34: execsim stays on SimL3Book (M5 option b)
+- **Decided:** keep `HistoricalReplayEngine` on `SimL3Book` over the raw stream, with three ties to the
+  shared layer:
+  - It consumes the shared validity table (done in M2) and the shared matcher (D29).
+  - The event log's `top_of_book` comes from the same `SimL3Book`.
+  - BookQuery is checked against `top_of_book` at 10,000 random valid times per symbol, and against
+    `SimL3Book` at order arrival and fill times (realdata parity tests).
+- **Why:** option (a), driving the engine from `events.parquet`, means rewriting the engine's
+  per-item loop, its quality records and its invariants tests. Option (b) gives the same guarantee
+  (one book semantics, checked) for much less risk.
+
+### D35: The D10 headline is the cross rule `cross_fills`
+- **Decided:**
+  - `execution.settle` and `metrics.analyze` default to `stop`.
+  - The headline rule `cross_fills` counts an order that arrives at or through our resting price as a
+    fill up to its own quantity, under every policy and whatever its evidence rank. After that item
+    nothing more is observed, and an order still incomplete is `resolved_by_cross`.
+  - Reports show `stop` next to it, with the share of fills that differ.
+
 ### D36: BookQuery reads only the event log; D5 is `mid_pre(msg_id)`
 - **Decided:**
   - **Input.** `bookquery.adapter` reads `events.parquet` (valid rows), `trades.parquet` and the L3 rows

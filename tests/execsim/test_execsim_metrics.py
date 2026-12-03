@@ -499,7 +499,9 @@ def test_evaluate_end_to_end_on_a_tape(tmp_path):
     strategies = [JoinBestStrategy(), ImproveQuoteStrategy(), QuoteDeeperStrategy()]
     from toxicflow.execsim.config import SimConfig
     c = SimConfig(latency_ns=0, symbols=(SYM,), order_qty={SYM: "0.5"}, horizon_ns=1 * S, audit_invariants=True)
-    result, rep = evaluate(c, strategies, schedule, files, markout_horizons_ns=(100 * MS, 1 * S, 2 * S))
+    # `ignore`: the late optimistic fill below is the crossing arrival at 2.4 s (the default `stop` drops it)
+    result, rep = evaluate(c, strategies, schedule, files, markout_horizons_ns=(100 * MS, 1 * S, 2 * S),
+                           cross_rule="ignore")
     # 1.5 s: the window ends at 2.5 s, inside the data (last item 2.9 s); 2.5 s: it would end at 3.5 s.
     # improve_quote skips at 1.5 s (spread is one tick after A2), so common support is the two requests at 5 ms
     assert rep.request_counts == {"total": 4, "eligible": 3, "common_support": 2, "data_gate": {},

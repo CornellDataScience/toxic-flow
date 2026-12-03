@@ -129,6 +129,8 @@ def test_trade_after_a_crossing_is_a_fill_only_under_ignore(tmp_path, side, make
         "stop": {CONS: (D(0), UNFILLED, True), BAL: (D(0), UNFILLED, True), OPT: (D(0), UNFILLED, True)},
         "fill_at_cross": {CONS: (D(0), UNFILLED, True), BAL: (D(0), UNFILLED, True),
                           OPT: (D("0.5"), FILLED, False)},
+        # D10 headline: the 0.2 crossing arrival trades with us under every policy, then nothing more
+        "cross_fills": {p: (D("0.2"), PARTIAL, True) for p in (CONS, BAL, OPT)},
     }
     for rule in CROSS_RULES:
         assert {p: outcome(o, p, rule) for p in POLICY_NAMES} == expected[rule], rule
@@ -137,7 +139,7 @@ def test_trade_after_a_crossing_is_a_fill_only_under_ignore(tmp_path, side, make
     assert [(sf.candidate.mechanism, sf.qty) for sf in opt.fills] == [
         (Mechanism.CROSS_ARRIVAL, D("0.2")), (Mechanism.INTERCEPT, D("0.3"))]  # the arrival's own qty, no more
     assert opt.first_fill_ts == at(30) and opt.complete_ts == at(40)
-    assert settle(o, BAL).filled_qty == D("0.4")  # the default is the legacy rule
+    assert settle(o, BAL).filled_qty == D(0)  # the default is `stop` (D10); it was `ignore` before M5
     with pytest.raises(ValueError):
         settle(o, BAL, cross_rule="first")
 
@@ -289,7 +291,8 @@ def test_trade_confirmed_fill_after_a_crossing_follows_the_rule(tmp_path):
 
 def check_rules(o, with_trades, untils):
     """Per rule: conservative <= balanced <= optimistic, bounded by the order quantity, monotone in
-    the horizon, and no candidate counted twice. Across rules: stop <= fill_at_cross <= ignore."""
+    the horizon, and no candidate counted twice. Across rules: stop <= fill_at_cross <= ignore, and
+    stop <= cross_fills."""
     for until in untils:
         got = {rule: [settle(o, p, until_ns=until, with_trades=with_trades, cross_rule=rule) for p in POLICY_NAMES]
                for rule in CROSS_RULES}
@@ -307,6 +310,7 @@ def check_rules(o, with_trades, untils):
         for i in range(len(POLICY_NAMES)):
             stop, at_cross, ignore = (got[rule][i].filled_qty for rule in ("stop", "fill_at_cross", "ignore"))
             assert stop <= at_cross <= ignore
+            assert stop <= got["cross_fills"][i].filled_qty  # the headline only adds the crossing arrival
             assert not got["ignore"][i].resolved_by_cross
     for rule in CROSS_RULES:
         for p in POLICY_NAMES:
@@ -395,7 +399,7 @@ def test_metrics_report_crossed_orders_separately(tmp_path):
     result, eng = replay(tmp_path, three_order_tape(), [req(5), req(2005), req(4005)])
     cfg = eng.cfg
     reports = {rule: analyze(result, cfg, cross_rule=rule) for rule in CROSS_RULES}
-    assert analyze(result, cfg).cross_rule == "ignore" and REPORTING_CROSS_RULE == "stop"
+    assert analyze(result, cfg).cross_rule == "stop" and REPORTING_CROSS_RULE == "stop"  # D10 default
     for rep in reports.values():  # placement and crossing do not depend on the rule
         lc = rep.lifecycle["join_best"]
         assert (lc.placed, lc.expired, lc.censored, lc.crossed, lc.inconsistent_crossings) == (3, 3, 0, 1, 1)

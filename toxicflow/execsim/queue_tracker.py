@@ -80,6 +80,25 @@ class QueueTracker:
         self.cross: CrossEvent | None = None  # first opposite-side order resting at or through our price
         self.diag: Counter = Counter()
 
+    @classmethod
+    def for_real_order(cls, books, order_id: str, side: Side, price: Decimal, t_ns: int,
+                       increase_policy: str = "keep") -> "QueueTracker":
+        """A tracker standing exactly where a REAL resting order stands at exchange time t_ns: the orders ahead
+        of it in BookQuery.queue_at(side, price, t_ns), in priority order (M6 shadow validation).
+
+        `books` is a toxicflow.bookquery BookQuery for the order's symbol. Feed the tracker the events after
+        t_ns (the real order's own events included: once nothing is ahead, a reduction of it is the
+        candidate this tracker predicts). Raises LookupError if t_ns is not a valid time or the order is not
+        resting at (side, price) then.
+        """
+        queue = books.queue_at(side.book_side[:-1], price, t_ns)
+        if queue is None:
+            raise LookupError(f"no valid book at {t_ns}")
+        ids = [oid for oid, _ in queue]
+        if order_id not in ids:
+            raise LookupError(f"{order_id} is not resting at {side.book_side} {price} at {t_ns}")
+        return cls(side, price, queue[:ids.index(order_id)], increase_policy)
+
     @property
     def ahead_qty(self) -> Decimal:
         return sum(self.ahead_ids.values(), Decimal(0))
