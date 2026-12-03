@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from toxicflow.bookquery import BookQuery, InvalidTimeError, OutsideDepthWarning, build_tables
+from toxicflow.bookquery import BookQuery, Books, InvalidTimeError, OutsideDepthWarning
 from toxicflow.bookquery.units import decimal_to_ticks, parse_iso_ns
 from toxicflow.kraken.book import L3Book, PairInfo
 from toxicflow.kraken.recorder import read_recording
@@ -299,22 +299,80 @@ def test_units():
         decimal_to_ticks(D("1.05"), 1)
 
 
-# --------------------------------------------------------- real recordings
+# ------------------------------------------------- pre-message mid, microprice, level helpers
 
-L3_FILES = sorted(Path(__file__).resolve().parents[1].glob("data/raw/l3/*/*.jsonl.gz"))
-PUBLIC_FILES = sorted(Path(__file__).resolve().parents[1].glob("data/raw/public/*/*.jsonl.gz"))
-def needs_data(fn):
-    """Reads data/raw/: realdata marker (skipped without --realdata) and skipped if no files."""
-    return pytest.mark.realdata(pytest.mark.skipif(not L3_FILES, reason="no L3 recordings under data/raw/l3")(fn))
+def _two_messages_same_ts():
+    """Two messages stamped 20: the as-of state at 20 is after both; mid_pre(msg) is before each one."""
+    rows = [
+        (10, "A", "bid", "100.0", 5, "snapshot"), (10, "X", "ask", "101.0", 4, "snapshot"),
+        (20, "A", "bid", "100.0", 5, "delete"),                     # msg 1: bid empties
+        (20, "B", "bid", "99.0", 2, "add"),                         # msg 2: new best bid 99.0
+        (30, "Y", "ask", "100.5", 1, "add"),                        # msg 3
+    ]
+    ev = make_events(rows)
+    ev["msg_id"] = [0, 0, 1, 2, 3]
+    return BookQuery.load(ev, pair=PAIR)
+
+
+def test_equal_timestamps_as_of_is_after_the_last_message():
+    bq = _two_messages_same_ts()
+    assert bq.mid_at(20) == pytest.approx(100.0)  # (99.0 + 101.0) / 2: after both messages at 20
+    assert bq.mid_at(19) == pytest.approx(100.5)
+    assert bq.mid_before(20) == pytest.approx(100.5)  # strictly before 20
+    assert bq.mid_before(21) == pytest.approx(100.0)
+
+
+def test_mid_pre_is_the_state_just_before_the_message():
+    bq = _two_messages_same_ts()
+    assert np.isnan(bq.mid_pre(0))  # the snapshot opens the interval: no pre-state
+    assert bq.mid_pre(1) == pytest.approx(100.5)
+    assert np.isnan(bq.mid_pre(2))  # after msg 1 the bid side is empty
+    assert bq.mid_pre(3) == pytest.approx(100.0)
+    assert np.isnan(bq.mid_pre(99))  # not a message of this symbol
+    np.testing.assert_allclose(bq.mid_pre(np.array([1, 3])), [100.5, 100.0])
+
+
+def test_microprice(bq):
+    # t=20: bid 100.0 x (2 + 3), ask 101.0 x 4
+    assert bq.microprice_at(20) == pytest.approx((100.0 * 4 + 101.0 * 5) / 9)
+
+
+def test_level_cleared_and_crossed(bq):
+    assert bq.first_cleared("bid", "100.0", 10, 60) == 50  # the 100.0 level empties at 50
+    assert bq.level_cleared("bid", "100.0", 10, 49) is False
+    assert bq.first_cleared("bid", "99.5", 10, 60) is None
+    assert bq.first_crossed("bid", "100.0", 10, 60) is None
+    # an ask at 100.0 meets the bid touch (100.0) at the first state after t0: the window is (t0, t1]
+    assert bq.first_crossed("ask", "100.0", 10, 60) == 20
+    assert bq.first_crossed("ask", "100.5", 10, 60) is None
+
+
+# --------------------------------------------------------- real recordings (via the pipeline stages)
+
+ROOT = Path(__file__).resolve().parents[1]
+L3_FILES = sorted(ROOT.glob("data/raw/l3/*/*.jsonl.gz"))
+PUBLIC_FILES = sorted(ROOT.glob("data/raw/public/*/*.jsonl.gz"))
 SYMBOL = "BTC/USD"
 
 
+def needs_data(fn):
+    """Reads data/raw/: realdata marker (skipped without --realdata) and skipped if no files."""
+    return pytest.mark.realdata(pytest.mark.skipif(not L3_FILES, reason="no L3 recordings under data/raw/l3")(fn))
+
+
 @pytest.fixture(scope="module")
-def real():
-    tables = build_tables(L3_FILES, PUBLIC_FILES, symbol=SYMBOL)
-    bq = BookQuery.load(tables.events, tables.trades, tables.valid_intervals,
-                        pair=tables.pair, depth=tables.depth, checkpoint_every=500)
-    return tables, bq
+def books():
+    """The validity and event log stages over the whole capture (reused when their provenance is current)."""
+    import sys
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import build_event_log
+    build_event_log.run(L3_FILES, PUBLIC_FILES, quiet=True)
+    return Books.from_dirs(checkpoint_every=2000)
+
+
+@pytest.fixture(scope="module")
+def real(books):
+    return books[SYMBOL]
 
 
 def raw_messages(sample=frozenset()):
@@ -346,14 +404,13 @@ def raw_messages(sample=frozenset()):
 
 
 @needs_data
-def test_real_every_checksum_matches(real):
-    # The recordings contain genuine feed desyncs (28 BTC/USD mismatches in the 12 h capture, the review's
-    # count), so "zero failures" only held for the original 2.5-minute sample. What must hold: every item
-    # the validity table trusts reproduces Kraken's checksum in the adapter's integer book (build_tables
-    # raises otherwise), and the failures counted are the validity module's.
-    tables, _ = real
-    assert tables.stats["checksum_ok"] > 0 and tables.stats["events"] > 0
-    assert tables.stats["checksum_fail"] == 28
+def test_real_loads_only_trusted_rows(books, real):
+    # The capture has 28 BTC/USD checksum failures (the review's count); the event log keeps their items
+    # as valid=False and BookQuery never sees them.
+    import json
+    cov = json.loads((ROOT / "data/derived/validity/coverage.json").read_text())
+    assert cov["feeds"]["l3"][SYMBOL]["checksum_fail"] == 28
+    assert len(real.events) > 0 and set(books) == {"BTC/USD", "ETH/USD"}
 
 
 @needs_data
@@ -361,11 +418,11 @@ def test_real_book_matches_exchange_checksum_and_existing_replay(real):
     """At sampled message times, book_at must match Kraken's checksum exactly, and
     level sizes must match the existing L3Book (which differs only in queue order
     after a size increase)."""
-    _, bq = real
+    bq = real
     last_at_ts = {}
     for k, (ts, _, _) in enumerate(raw_messages()):
         last_at_ts[ts] = k  # the as-of state at ts is after the last message with that ts
-    sampled = set(sorted(last_at_ts.values())[::40])
+    sampled = set(sorted(last_at_ts.values())[::400])
     compared = 0
     for k, (ts, checksum, ref_levels) in enumerate(raw_messages(frozenset(sampled))):
         if k not in sampled or not bq.is_valid(ts):
@@ -377,12 +434,12 @@ def test_real_book_matches_exchange_checksum_and_existing_replay(real):
                           for side in (ours.bids, ours.asks)]
             assert our_levels == ref_levels
             compared += 1
-    assert compared > 100
+    assert compared > 1000
 
 
 @needs_data
 def test_real_top_of_book_series_matches_book_at(real):
-    _, bq = real
+    bq = real
     rng = np.random.default_rng(0)
     lo, hi = bq.valid_intervals[0][0], bq.valid_intervals[-1][1]
     for t in rng.integers(lo, hi, 300):
@@ -395,20 +452,110 @@ def test_real_top_of_book_series_matches_book_at(real):
 
 
 @needs_data
+@pytest.mark.parametrize("symbol", ["BTC/USD", "ETH/USD"])
+def test_real_mid_equals_event_log_top_of_book(books, symbol):
+    """Parity at 10,000 random valid times per symbol: BookQuery's replay (bookquery.Book over the stored
+    events) equals the event log's own top_of_book (SimL3Book, an independent book implementation)."""
+    import pyarrow.parquet as pq
+    bq = books[symbol]
+    tob = pq.read_table(ROOT / "data/derived/eventlog/top_of_book.parquet",
+                        filters=[("symbol", "==", symbol), ("valid", "==", True)]).to_pandas()
+    rng = np.random.default_rng(7)
+    iv = np.array(bq.valid_intervals)
+    w = (iv[:, 1] - iv[:, 0]).astype(float)
+    j = rng.choice(len(iv), 10_000, p=w / w.sum())
+    t = iv[j, 0] + (rng.random(10_000) * (iv[j, 1] - iv[j, 0])).astype(np.int64)
+    k = np.searchsorted(tob["exchange_ts_ns"].to_numpy(), t, "right") - 1
+    ref = tob.iloc[k]
+    best = bq.best_at(t)
+    assert (best["bid_price"].to_numpy() == ref["bid"].to_numpy()).all()
+    assert (best["ask_price"].to_numpy() == ref["ask"].to_numpy()).all()
+    assert (best["bid_qty"].to_numpy() == pytest.approx(ref["bid_size"].to_numpy()))
+    assert (best["ask_qty"].to_numpy() == pytest.approx(ref["ask_size"].to_numpy()))
+    np.testing.assert_allclose(bq.microprice_at(t), ref["microprice"].to_numpy(), rtol=1e-12)
+
+
+@needs_data
+@pytest.mark.parametrize("symbol", ["BTC/USD", "ETH/USD"])
+def test_real_book_is_sane_inside_valid_intervals(books, symbol):
+    """Every top-of-book state inside a valid interval: both sides present, never crossed, spread >= 1 tick."""
+    tob = books[symbol]._tob
+    assert (tob["bid_px"] >= 0).all() and (tob["ask_px"] >= 0).all()  # so no NaN mid
+    assert ((tob["ask_px"] - tob["bid_px"]) >= 1).all()
+
+
+@pytest.fixture(scope="module")
+def l2_top(books):
+    """The public L2 feed's best bid/ask (float) at the last L2 message of each exchange timestamp, for items
+    whose checksum passed inside a valid L2 interval: symbol -> (ts, bid, ask)."""
+    from toxicflow.execsim.reader import KIND_META, KIND_MSG, RecordingReader
+    from toxicflow.kraken.book import L2Book
+    from toxicflow.validity import L2, Validity
+    validity = Validity.read(ROOT / "data/derived/validity")
+    l2, meta, last = {}, None, {"BTC/USD": {}, "ETH/USD": {}}
+    for rec in RecordingReader(files=sorted(PUBLIC_FILES, key=lambda p: p.name), stream="public"):
+        if rec.kind == KIND_META:
+            meta, l2 = rec.payload, {}
+            continue
+        m = rec.payload
+        if rec.kind != KIND_MSG or m.get("channel") != "book" or m.get("type") not in ("snapshot", "update"):
+            continue
+        for item in m["data"]:
+            sym = item["symbol"]
+            if sym not in last:
+                continue
+            b = l2.get(sym)
+            if b is None:
+                p = meta["pairs"][sym]
+                b = l2[sym] = L2Book(PairInfo(sym, p["price_precision"], p["qty_precision"]), meta["depth"])
+            if (b.apply(m["type"], item) and b.timestamp and b.bids and b.asks
+                    and validity.item_interval(L2, sym, rec.pos) is not None):
+                last[sym][parse_iso_ns(b.timestamp)] = (float(b.best_bid()), float(b.best_ask()))
+    out = {}
+    for sym, d in last.items():
+        ts = np.array(sorted(d), dtype=np.int64)
+        out[sym] = (ts, np.array([d[t][0] for t in ts]), np.array([d[t][1] for t in ts]))
+    return out
+
+
+@needs_data
+@pytest.mark.parametrize("symbol", ["BTC/USD", "ETH/USD"])
+def test_real_l3_mid_equals_l2_feed_mid(books, l2_top, symbol):
+    """At every exchange timestamp where the L2 feed's book is checksum-valid and the L3 book is valid, the L3
+    best bid/ask equals the L2 feed's. The L2 feed stamps whole microseconds while L3 items carry nanoseconds,
+    so an L2 update stamped at µs U already includes the L3 events stamped inside U: the L3 state to compare is
+    the one as of the END of that microsecond (U + 999 ns). Compared at U itself, 0.8% (BTC) / 1.9% (ETH) of
+    states differ, all of them resolved by this rule (PROGRESS.md M4)."""
+    bq = books[symbol]
+    ts, bid, ask = l2_top[symbol]
+    assert (ts % 1000 == 0).all()  # the L2 clock is whole µs
+    t = ts + 999
+    ok = bq.is_valid(t)
+    t, bid, ask = t[ok], bid[ok], ask[ok]
+    best = bq.best_at(t)
+    tick = 10.0 ** -bq.pair.price_precision
+    same = ((np.abs(best["bid_price"].to_numpy() - bid) < tick / 2)
+            & (np.abs(best["ask_price"].to_numpy() - ask) < tick / 2))
+    print(f"{symbol}: {len(t):,} L2 timestamps compared, top-of-book mismatches {(~same).sum()}")
+    assert len(t) > 1_000_000 and same.all()
+
+
+@needs_data
 def test_real_checkpoints_equal_full_replay(real):
-    tables, bq = real
-    slow = BookQuery.load(tables.events, valid_intervals=tables.valid_intervals,
-                          pair=tables.pair, depth=tables.depth, checkpoint_every=10**9)
+    bq = real
     rng = np.random.default_rng(1)
     lo, hi = bq.valid_intervals[0][0], bq.valid_intervals[-1][1]
-    for t in rng.integers(lo, hi, 100):
+    times = rng.integers(lo, hi, 100)
+    slow = BookQuery.load(bq.events, valid_intervals=pd.DataFrame(bq.valid_intervals, columns=["start", "end"]),
+                          pair=bq.pair, depth=bq.depth, checkpoint_every=10**9)
+    for t in times:
         a, b = bq.book_at(int(t)), slow.book_at(int(t))
         assert (a is None and b is None) or book_state(a) == book_state(b)
 
 
 @needs_data
 def test_real_iter_book_ends_at_book_at(real):
-    _, bq = real
+    bq = real
     t0 = bq.valid_intervals[0][0]
     t1 = t0 + 20 * 10**9
     last = None
@@ -418,11 +565,21 @@ def test_real_iter_book_ends_at_book_at(real):
 
 
 @needs_data
-def test_real_recv_clock(real):
-    tables, _ = real
-    bq = BookQuery.load(tables.events, tables.trades, tables.valid_intervals,
-                        pair=tables.pair, depth=tables.depth, clock="recv")
-    t = int(tables.events["ts_recv"].iloc[5000])
+def test_real_recv_clock(books):
+    from toxicflow.bookquery.adapter import load
+    bq = load(SYMBOL, clock="recv", checkpoint_every=5000)
+    t = int(bq.events["ts_recv"].iloc[5000])
     assert bq.is_valid(t)
-    assert len(bq.trades_between(t, t + 10**10)) == ((tables.trades["ts_recv"] > t) &
-                                                      (tables.trades["ts_recv"] <= t + 10**10)).sum()
+    tr = bq.trades
+    assert len(bq.trades_between(t, t + 10**10)) == ((tr["ts_recv"] > t) & (tr["ts_recv"] <= t + 10**10)).sum()
+
+
+def test_book_after_a_message_ignores_later_messages_with_the_same_time():
+    bq = _two_messages_same_ts()
+    after1 = bq.book_after(1)  # bid side emptied, msg 2 (same ts) not applied
+    assert after1.best().bid_price is None and after1.best().ask_price == D("101.0")
+    assert book_state(bq.book_after(2)) == book_state(bq.book_at(20))
+    assert bq.book_after(99) is None
+    for every in (1, 2):
+        alt = BookQuery.load(bq.events, pair=PAIR, checkpoint_every=every)
+        assert book_state(alt.book_after(1)) == book_state(after1)

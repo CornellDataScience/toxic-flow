@@ -4,7 +4,11 @@ Rules every query follows:
 
 As-of: a query at time t reflects every event with ts <= t, applied in
     original message order (`seq`), and nothing after. Events that share a
-    timestamp are applied together, so a query never sees half of a message.
+    timestamp are applied together, so a query never sees half of a message,
+    nor some of several messages stamped alike: at equal timestamps the state
+    is the one after the last of them. The state strictly before a time is
+    mid_before(t); the state just before one message (D5's pre-fill mid) is
+    mid_pre(msg_id).
 
 Clock: all times are int ns since the epoch (UTC) in one clock, chosen at load:
     "exchange" (Kraken's per-message `timestamp`, the default) or "recv"
@@ -50,7 +54,7 @@ from .units import HorizonLike, TimeLike, TimesLike, decimal_to_ticks, horizon_n
 log = logging.getLogger(__name__)
 
 CLOCKS = ("exchange", "recv")
-CACHE_VERSION = 2  # 2: snapshot messages inside an interval reset the book
+CACHE_VERSION = 3  # 2: snapshot messages inside an interval reset the book; 3: one row per message
 
 
 class InvalidTimeError(LookupError):
@@ -161,6 +165,7 @@ class BookQuery:
         self._qty = _ticks(ev, "qty", pair.qty_precision)
         self._oid = ev["order_id"].tolist()
         group_key = ev["msg_id"].to_numpy() if "msg_id" in ev.columns else self._ts
+        self._msg = np.asarray(group_key, dtype=np.int64)
         # truncate the book after event i if the next event is another message
         self._msg_end = np.r_[group_key[1:] != group_key[:-1], True] if len(ev) else np.zeros(0, bool)
         # a snapshot message replaces the book: also inside a valid interval (a continuous resync, D4)
@@ -232,7 +237,8 @@ class BookQuery:
         ts, kind, side, price, qty, oid, msg_end, reset = (
             self._ts.tolist(), self._kind.tolist(), self._side.tolist(),
             self._price.tolist(), self._qty.tolist(), self._oid, self._msg_end.tolist(), self._reset.tolist())
-        rows: list[tuple[int, int, int, int, int, int]] = []
+        rows: list[tuple[int, int, int, int, int, int, int]] = []
+        msg = self._msg.tolist()
         self._ckpts: list[list[_Checkpoint]] = []
         every = self.checkpoint_every
         for j, (lo, hi) in enumerate(zip(self._iv_lo.tolist(), self._iv_hi.tolist())):
@@ -246,16 +252,16 @@ class BookQuery:
                 if msg_end[i] or i == hi - 1:
                     book.truncate()
                 since += 1
-                if i == hi - 1 or ts[i + 1] != ts[i]:
+                if msg_end[i] or i == hi - 1:  # one top-of-book row per message
                     book.ts = ts[i]
-                    rows.append((ts[i], j, *book.best_ticks()))
-                    if since >= every:
+                    rows.append((ts[i], j, msg[i], *book.best_ticks()))
+                    if since >= every and (i == hi - 1 or ts[i + 1] != ts[i]):
                         ckpts.append(_Checkpoint(ts[i], i + 1, book.copy()))
                         since = 0
             self._ckpts.append(ckpts)
-        arr = np.array(rows, dtype=np.int64).reshape(-1, 6)
+        arr = np.array(rows, dtype=np.int64).reshape(-1, 7)
         self._tob = {name: arr[:, k].copy() for k, name in
-                     enumerate(("ts", "interval", "bid_px", "bid_qty", "ask_px", "ask_qty"))}
+                     enumerate(("ts", "interval", "msg", "bid_px", "bid_qty", "ask_px", "ask_qty"))}
 
     # ------------------------------------------------------------ validity
 
@@ -378,6 +384,88 @@ class BookQuery:
             return {k: float(v[0]) for k, v in out.items()}
         return pd.DataFrame(out, index=pd.Index(flat, name="t"))
 
+    def mid_before(self, t: TimesLike) -> float | np.ndarray:
+        """Mid from every event with ts < t (strictly), within the interval that contains t. NaN when
+        nothing of that interval was applied before t."""
+        arr = to_ns_array(t)
+        flat = np.atleast_1d(arr).ravel()
+        _, jj, ok = self._locate(flat)
+        self._check(ok, flat)
+        idx = np.searchsorted(self._tob["ts"], flat, "left") - 1
+        good = ok & (idx >= 0)
+        ii = np.where(idx >= 0, idx, 0)
+        good &= self._tob["interval"][ii] == jj if len(ii) else good
+        mid = self._mid(ii, good)
+        return float(mid[0]) if arr.ndim == 0 else mid.reshape(arr.shape)
+
+    def mid_pre(self, msg_id) -> float | np.ndarray:
+        """D5: the mid immediately before message `msg_id` is applied (the state after the previous message
+        of the same valid interval). NaN when the message is not a valid message of this symbol or opens
+        its interval (there is no pre-state)."""
+        m = np.asarray(msg_id, dtype=np.int64)
+        flat = np.atleast_1d(m).ravel()
+        tob_msg = self._tob["msg"]
+        k = np.searchsorted(tob_msg, flat, "left")  # this message's row (rows are in message order)
+        kk = np.minimum(k, max(len(tob_msg) - 1, 0))
+        known = (k < len(tob_msg)) & (tob_msg[kk] == flat) if len(tob_msg) else np.zeros(len(flat), bool)
+        prev = kk - 1
+        good = known & (prev >= 0)
+        pp = np.where(prev >= 0, prev, 0)
+        if len(tob_msg):
+            good &= self._tob["interval"][pp] == self._tob["interval"][kk]
+        mid = self._mid(pp, good)
+        return float(mid[0]) if m.ndim == 0 else mid.reshape(m.shape)
+
+    def microprice_at(self, t: TimesLike) -> float | np.ndarray:
+        """(bid * ask_size + ask * bid_size) / (bid_size + ask_size) as of t, float. NaN if invalid or a side
+        is empty."""
+        ii, ok, _, shape = self._top(t)
+        bid, ask = self._tob["bid_px"][ii], self._tob["ask_px"][ii]
+        bq, aq = self._tob["bid_qty"][ii].astype(float), self._tob["ask_qty"][ii].astype(float)
+        good = ok & (bid >= 0) & (ask >= 0) & (bq + aq > 0)
+        b = ticks_to_float(bid, self.pair.price_precision)
+        a = ticks_to_float(ask, self.pair.price_precision)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out = (b * aq + a * bq) / (bq + aq)
+        out[~good] = np.nan
+        return float(out[0]) if shape == () else out.reshape(shape)
+
+    def first_cleared(self, side: str | int, price: PriceLike, t0: TimeLike, t1: TimeLike) -> int | None:
+        """First time in (t0, t1], inside the valid interval containing t0, at which the `side` touch is
+        worse than `price` (a bid level below it, or the side empty): the level at `price` and everything
+        better than it is gone. None if that never happens by t1 or by the interval's end (censored)."""
+        sc = side_code(side)
+        px = Book(self.pair).price_ticks(price)
+        col = self._tob["bid_px" if sc == BID else "ask_px"]
+        return self._first(t0, t1, lambda lo, hi: (col[lo:hi] < px) if sc == BID
+                           else ((col[lo:hi] > px) | (col[lo:hi] < 0)))
+
+    def first_crossed(self, side: str | int, price: PriceLike, t0: TimeLike, t1: TimeLike) -> int | None:
+        """First time in (t0, t1], inside the interval containing t0, at which the OPPOSITE touch reaches
+        `price` (an ask at or below a bid price, or a bid at or above an ask price). None otherwise."""
+        sc = side_code(side)
+        px = Book(self.pair).price_ticks(price)
+        col = self._tob["ask_px" if sc == BID else "bid_px"]
+        return self._first(t0, t1, lambda lo, hi: ((col[lo:hi] >= 0) & (col[lo:hi] <= px)) if sc == BID
+                           else (col[lo:hi] >= px))
+
+    def level_cleared(self, side: str | int, price: PriceLike, t0: TimeLike, t1: TimeLike) -> bool:
+        """Whether first_cleared(...) happens in (t0, t1]."""
+        return self.first_cleared(side, price, t0, t1) is not None
+
+    def _first(self, t0: TimeLike, t1: TimeLike, test) -> int | None:
+        a, b = to_ns(t0), to_ns(t1)
+        _, jj, ok = self._locate(np.array([a], dtype=np.int64))
+        if not ok[0]:
+            return None
+        j = int(jj[0])
+        b = min(b, int(self._iv_end[j]))
+        tob_ts = self._tob["ts"]
+        lo = int(np.searchsorted(tob_ts, a, "right"))
+        hi = int(np.searchsorted(tob_ts, b, "right"))
+        hit = np.flatnonzero(test(lo, hi) & (self._tob["interval"][lo:hi] == j)) if hi > lo else []
+        return int(tob_ts[lo + hit[0]]) if len(hit) else None
+
     # --------------------------------------------------------- full book
 
     def _book_at(self, t_ns: int, check: bool = True) -> tuple[Book, int, int] | None:
@@ -403,6 +491,13 @@ class BookQuery:
         stop = min(hi, int(np.searchsorted(self._ts, t_ns, "right")))
         if stop <= i:
             return i
+        self._apply_range(book, i, stop, hi)
+        return stop
+
+    def _apply_range(self, book: Book, i: int, stop: int, hi: int) -> None:
+        """Apply events i..stop-1 of an interval ending (exclusive) at hi."""
+        if stop <= i:
+            return
         kind, side, price, qty, msg_end, reset = (a[i:stop].tolist() for a in (
             self._kind, self._side, self._price, self._qty, self._msg_end, self._reset))
         oid = self._oid
@@ -413,7 +508,23 @@ class BookQuery:
             if msg_end[n] or i + n == hi - 1:
                 book.truncate()
         book.ts = int(self._ts[stop - 1])
-        return stop
+
+    def book_after(self, msg_id: int) -> Book | None:
+        """Full L3 book right after message `msg_id` (a private copy), or None if it is not a valid message of
+        this symbol. Unlike book_at, later messages stamped with the same time are not applied."""
+        stop = int(np.searchsorted(self._msg, msg_id, "right"))
+        if stop == 0 or self._msg[stop - 1] != msg_id:
+            return None
+        j = int(np.searchsorted(self._iv_lo, stop - 1, "right")) - 1
+        if j < 0 or stop - 1 >= self._iv_hi[j]:
+            return None
+        book, i = Book(self.pair, self.depth), int(self._iv_lo[j])
+        for c in reversed(self._ckpts[j]):
+            if c.next_i <= stop:
+                book, i = c.book.copy(), c.next_i
+                break
+        self._apply_range(book, i, stop, int(self._iv_hi[j]))
+        return book
 
     def book_at(self, t: TimeLike) -> Book | None:
         """Full L3 book after all events with ts <= t (a private copy), or None if invalid.

@@ -186,6 +186,23 @@ conservatively that still needs a team call.
   - **Book:** the event log uses `SimL3Book`, the simulator's book, now with per-event qty ahead and
     level rank.
 
+### D36: BookQuery reads only the event log; D5 is `mid_pre(msg_id)`
+- **Decided:**
+  - **Input.** `bookquery.adapter` reads `events.parquet` (valid rows), `trades.parquet` and the L3 rows
+    of `valid_intervals.parquet`; the raw-JSON path is deleted. `Books` holds one lazily built
+    BookQuery per symbol.
+  - **One state per message.** The top-of-book series keeps one row per message, not per distinct
+    timestamp. That gives:
+    - `mid_pre(msg_id)`: D5's mid immediately before a message, NaN when the message opens its
+      interval.
+    - `book_after(msg_id)`: the book after one message even when others share its timestamp.
+    - As-of queries at time t still see the state after the last message stamped ≤ t.
+  - **Other accessors:** `mid_before(t)` (strictly before t), `microprice_at(t)`,
+    `first_cleared` / `first_crossed` / `level_cleared` (the touch moving past a price within one
+    interval, censored at its end).
+- **Why:** D5 needs the pre-message state. Several messages can share an exchange timestamp, so a
+  per-timestamp series cannot express it.
+
 ### D37: Provenance keys code by content
 - **Decided:** a stage's provenance key covers the stage, config, input contents and `code_hash`.
   `code_hash` is a sha256 over (path, content sha256) of every non-ignored file under `toxicflow/`,

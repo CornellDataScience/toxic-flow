@@ -180,3 +180,71 @@ Adds (valid rows, BTC / ETH):
 **Open items**
 - D33: prints with no visible reduction (hidden liquidity, 0.13% / 0.26% of trades) are not queue-aware
   fills.
+
+## M4: BookQuery reads the event log
+
+**What changed**
+- `bookquery/adapter.py` is now a thin loader for `events.parquet` (valid rows), `trades.parquet` and
+  the L3 rows of `valid_intervals.parquet`. `Books` holds one lazily built BookQuery per symbol. The
+  raw-JSON path (`build_tables`) is deleted, after the parity check below.
+- One top-of-book row per message (cache version 3), which gives D5's pre-message state (D36). New
+  accessors:
+  - `mid_pre(msg_id)` and `book_after(msg_id)`;
+  - `mid_before(t)` (strictly before t) and `microprice_at(t)`;
+  - `first_cleared` / `first_crossed` / `level_cleared` (for M7 and M9).
+- The as-of semantics at equal timestamps are written into the module docstring and tested: the
+  state at t is after the last message stamped ≤ t.
+- `scripts/bench_bookquery.py` was rewritten for the event log; `markouts_example.py` uses `load()`.
+
+**Parity, before deleting the old adapter** (old `build_tables` from commit 3183040, run from a
+scratch copy, against the event log, whole capture):
+
+| | BTC | ETH |
+|---|---|---|
+| events | 3,902,193 | 5,879,708 |
+| event rows identical | yes | yes |
+| top-of-book series identical | yes | yes |
+| full-book mismatches (levels, IDs, sizes, queue order) at 10,000 random valid times | 0 | 0 |
+| old adapter build | 102 s | 129 s |
+| event-log load | 8 s | 12 s |
+
+**Tests**
+- Synthetic: equal-timestamp as-of, `mid_pre`, `book_after`, microprice, level cleared/crossed.
+- Realdata (whole capture; 13 pass):
+  - only trusted rows are loaded (the 28 BTC checksum failures stay out);
+  - `book_at` matches Kraken's checksum at every 400th message (> 1,000 compared) and the existing
+    `L3Book` level sizes;
+  - top-of-book series vs `book_at`; BookQuery vs the event log's own `top_of_book` at 10,000 random
+    valid times per symbol (two independent book implementations);
+  - inside valid intervals the book is never crossed, the spread is ≥ 1 tick, and no mid is NaN;
+  - checkpoint replay equals full replay; `iter_book` ends at `book_at`; the receive clock works.
+- **L3 mid vs the L2 feed:** compared at every L2 timestamp where both books are valid, 2,203,836 (BTC)
+  and 3,568,002 (ETH). **0 mismatches.**
+  - The L2 feed stamps whole microseconds; L3 stamps nanoseconds. An L2 update at µs U therefore
+    already includes L3 events stamped inside U, and the comparison is at U + 999 ns.
+  - Compared at U itself, 0.77% (BTC) and 1.87% (ETH) of states differ. 99.7% / 99.99% of those fall
+    at times with no L3 message at exactly U, and all of them match at the end of the microsecond.
+
+**Benchmark** (whole capture, `checkpoint_every=2000`, one process loading BTC then ETH):
+
+| | BTC | ETH |
+|---|---|---|
+| events / messages | 3.90 M / 2.73 M | 5.88 M / 4.34 M |
+| load (Parquet + replay + checkpoints) | 7.1 s | 10.7 s |
+| peak RSS after load (cumulative) | 3.1 GB | 4.6 GB |
+| `mid_at`, `best_at`, `mid_pre`, `microprice_at` (vectorized, per query) | 0.04–0.42 µs | 0.04–0.51 µs |
+| `mid_after`, 11 horizons (per query) | 0.56 µs | 0.64 µs |
+| `mid_at` scalar call | 9.5 µs | 9.5 µs |
+| `book_at` / `queue_ahead` | 0.81 ms | 0.82 ms |
+| `iter_book`, 10 minutes | 0.15 s | 0.21 s |
+
+**Open items**
+- Memory. Checkpoints are not the cost: with no checkpoints the BTC peak is still 3.1 GB, against
+  3.2 GB at 2,000. The costs are:
+  - reading the valid rows: 1.2 GB RSS;
+  - the build's per-event Python lists (the review's `adapter.py` tuple construction, now in
+    `BookQuery._build`) and the per-event `order_id` list: 1.7 GB more, most of it still held after
+    the load.
+
+  Both symbols fit in one process on the 24 GB machine, so this is left as is. The fix, if needed:
+  replay from the numpy columns in chunks.
