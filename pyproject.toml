@@ -21,6 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+ml = ["scikit-learn>=1.4"]                       # the toxicity stage (D41)
 
 [tool.setuptools.packages.find]
 include = ["toxicflow*"]

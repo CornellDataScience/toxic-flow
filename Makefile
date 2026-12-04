@@ -1,13 +1,17 @@
 # One command from data/raw/ to the markout report (M10). Stages reuse their outputs when provenance matches.
 PY ?= .venv/bin/python
 
-.PHONY: report report-force test test-realdata
+.PHONY: report report-force toxicity test test-realdata
 
 report:
 	$(PY) scripts/make_markout_report.py
 
 report-force:
 	$(PY) scripts/make_markout_report.py --force
+
+# Phase 3 (D41): pre-fill features and the first walk-forward toxicity model. Needs scikit-learn (pip install -e ".[ml]").
+toxicity:
+	$(PY) scripts/toxicity.py
 
 test:
 	$(PY) -m pytest -q
