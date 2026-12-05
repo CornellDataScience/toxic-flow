@@ -118,12 +118,84 @@ def headline_table(t) -> pd.DataFrame:
             row[f"adverse {h}"] = _ci(r[f"adverse_{h}"], r[f"adverse_{h}_low"], r[f"adverse_{h}_high"])
         for h in study.HEADLINE_HORIZONS:
             row[f"net {h}"] = _ci(r[f"net_{h}"], r[f"net_{h}_low"], r[f"net_{h}_high"])
-        row["break-even"] = r["breakeven"] or "none"
+        row["break-even"] = r["breakeven"] or "net >= 0 at every horizon"
         tk = f"toxic_{study.TOXIC_H}"
         row[f"toxic share {study.TOXIC_H}"] = _ci(r[tk], r[f"{tk}_low"], r[f"{tk}_high"], ".1%")
         row["thin"] = "yes" if r["thin"] else ""
         rows.append(row)
     return pd.DataFrame(rows)
+
+
+def spread_table(t) -> pd.DataFrame:
+    rows = []
+    for r in t["spread_at_fill_summary"].to_dict("records"):
+        rows.append({"symbol": r["symbol"], "population": figures.POP_LABEL[r["population"]], "fills": r["fills"],
+                     "median spread (ticks)": f"{r['median_spread_ticks']:g}",
+                     "p90 spread (ticks)": f"{r['p90_spread_ticks']:g}", "1 tick": f"{r['share_1_tick']:.1%}",
+                     "inside best (fills)": _ci(r["inside_per_fill"], r["inside_per_fill_low"],
+                                                r["inside_per_fill_high"], ".1%"),
+                     "inside best (volume)": _ci(r["inside_volume"], r["inside_volume_low"], r["inside_volume_high"],
+                                                 ".1%"),
+                     "at best": f"{r['share_at_best']:.1%}", "behind best": f"{r['share_behind_best']:.1%}"})
+    return pd.DataFrame(rows)
+
+
+def breakeven_table(t) -> pd.DataFrame:
+    b = t["breakeven"]
+    b = b[b["population"].isin(study.MAIN)]
+    return pd.DataFrame([{"symbol": r["symbol"], "population": figures.POP_LABEL[r["population"]],
+                          "weighting": r["weighting"].replace("_", "-"),
+                          "spread captured (bps)": _ci(r["spread_captured"], r["spread_captured_low"],
+                                                       r["spread_captured_high"]),
+                          "net at fill (bps)": f"{r['net_at_fill']:.2f}",
+                          "break-even": r["breakeven"] or "net >= 0 at every horizon"}
+                         for r in b.to_dict("records")])
+
+
+def shadow_section(rep: dict, t) -> list[str]:
+    sh, sm = rep["gate"], rep["summary"]
+    ctrl = (rep.get("control") or {}).get("summary", {})
+    sel = rep.get("selection", {})
+    raw = rep.get("raw_feed") or {}
+    rows = []
+    rank = {"filled": 0, "partial": 1, "canceled": 2, "resting": 3}
+    for r in sorted(t["shadow"].to_dict("records"), key=lambda r: (r["symbol"], rank.get(r["bucket"], 9))):
+        filled = r["with_fills"] > 0
+        rows.append({"symbol": r["symbol"], "bucket": r["bucket"], "N": r["n"], "with real fill": r["with_fills"],
+                     "fill-time disagreements": r["fill_time_disagreements"] if filled else "-",
+                     "fill-qty disagreements": r["fill_qty_disagreements"] if filled else "-",
+                     "false fills": r["false_fills_on_unfilled"] if not filled else "-",
+                     "predicted no fill": f"{r['predicted_no_fill']:.2%}" if not filled else "-",
+                     "wrong tracker: disagreements / false fills":
+                         f"{r.get('control_fill_time_disagreements', '-')} / {r.get('control_false_fills_on_unfilled', '-')}"})
+    excl = ", ".join(f"{k.removeprefix('excluded_').replace('_', ' ')} {v:,}" for k, v in sorted(sel.items())
+                     if k.startswith("excluded_"))
+    rawtxt = "; ".join(f"{k} fills {sum(v.values()):,}, {v.get('ok', 0):,} line up" for k, v in raw.items())
+    return ["## Shadow validation", "",
+            "Real orders that joined the best level as new orders, tracked **blind** (D40): the tracker never sees "
+            "the order's own events and infers fills from raw trade prints and the queue ahead only. The truth is "
+            "the order's own reductions labeled by the trade matcher (D29). An earlier version fed the tracker the "
+            "order's own events, so its 100 % agreement was by construction (`scripts/shadow_audit.py` compares both).",
+            "",
+            f"Gate (>= 99 % first-fill-time agreement, zero qty_ahead divergences, negative control caught): "
+            f"**{'PASS' if sh['pass'] else 'FAIL'}**. First fill in the same exchange microsecond (trade prints carry "
+            f"µs; L3 items carry ns) on {sh['filled_orders']:,} filled real orders: {sh['fill_time_agreement']:.4%} "
+            f"({sh['fill_time_disagreements']:,} disagreement{'' if sh['fill_time_disagreements'] == 1 else 's'}); "
+            f"in the same L3 item: {sh['exact_item_agreement']:.2%}. "
+            f"Filled quantity: {sh['fill_qty_agreement']:.4%}. False fills on orders never filled: {sh['false_fills']:,}. "
+            f"qty_ahead divergences: {sh['ahead_divergences']:,} in {sm['ahead_checks']:,} checks.",
+            "",
+            "Negative control (a tracker that lets cancels behind the order move it forward): first-fill agreement "
+            f"{ctrl.get('fill_time_agreement', float('nan')):.2%} ({ctrl.get('fill_time_disagreements', 0):,} "
+            f"disagreements), false fills {ctrl.get('false_fills', 0):,}, qty_ahead divergences "
+            f"{ctrl.get('ahead_divergences', 0):,}: caught = {sh['control_detected']}.",
+            "",
+            f"Excluded before scoring: {excl}; own reduction the matcher could not label (trade feed unhealthy) "
+            f"{sm['excluded_ambiguous']:,}. Raw trade feed, read with an independent parser (prints on the order's "
+            f"maker side at its price, in the fill's µs or the next, at least the fill's quantity): {rawtxt}.",
+            "", _md(pd.DataFrame(rows)),
+            f"{len(rep['disagreements'])} disagreements are listed with diagnoses in "
+            "`data/derived/shadow/shadow_report.md`.", "", "L2-only estimators:", "", _md(t["l2_estimators"]), ""]
 
 
 def open_decisions(path: Path = REPO / "DECISIONS.md") -> list[str]:
@@ -149,7 +221,6 @@ def thin_buckets(t) -> list[str]:
 
 
 def report_md(t, caps: dict, run_id: str, data: dict, stage_s: dict) -> str:
-    sh = data["shadow"]["gate"]
     cov = t["coverage"]
     sim_runs = t["sim_runs"]
     L = []
@@ -162,20 +233,23 @@ def report_md(t, caps: dict, run_id: str, data: dict, stage_s: dict) -> str:
           f"Volume-weighted means per unit traded. Simulated fills: {LATENCY_NS // MS} ms latency (D7), D9 orders, "
           "queue-aware settled with the `cross_fills` rule (D10/D35); naive fills per D11 on the same placements. "
           f"Net = spread captured + adverse - fee ({CONFIG.fee_bps:g} bps, D12). Toxic = adverse < -half-spread (D13). "
-          "Break-even = first horizon whose mean net is below zero.", "", _md(headline_table(t))]
+          "Break-even = first horizon whose mean net is below zero; where mean spread captured - fee <= 0 the "
+          f"mean net is already negative at the fill: \"{study.NO_BREAKEVEN}\".", "", _md(headline_table(t)),
+          "Break-even per population in figure 1's weighting (real maker fills per fill there; the dash-dot line is "
+          "at fee - spread captured):", "", _md(breakeven_table(t))]
+    L += ["## Quoted spread at fill (diagnostic)", "",
+          "Ask minus bid in the pre-fill book that mid0 is taken from (D5), in ticks, over the fills with a markout at the shortest "
+          "horizon (the N used in every figure). 'Inside best': our price was better than the recorded best on our "
+          "side, i.e. the simulated order was alone at a level the real book had left (exact in half ticks: "
+          "spread captured < half-spread). Intervals: 95 % block bootstrap. Figure 13 has the histogram.", "",
+          _md(spread_table(t))]
     L += ["## Simulation runs", "", _md(sim_runs), ""]
     L += ["## Data coverage", "",
           "Valid time per feed and symbol (an interval starts only at a checksum-valid snapshot, D3; a mid-interval "
           "resync is continuous only if the running book equals the snapshot, D4).", "", _md(cov)]
     L += ["Markout rows dropped because the horizon left valid data (never bridged):", "",
           _md(t["drops"]), ""]
-    L += ["## Shadow validation", "",
-          f"Gate (>= 99 % first-fill-time agreement, zero unexplained qty_ahead divergences): "
-          f"**{'PASS' if sh['pass'] else 'FAIL'}**. Agreement {sh['fill_time_agreement']:.4%} on "
-          f"{sh['filled_orders']:,} filled real orders; qty_ahead divergences: {sh['ahead_divergences']}. "
-          f"{len(data['shadow']['disagreements'])} disagreements are listed with diagnoses in "
-          "`data/derived/shadow/shadow_report.md`.", "", _md(t["shadow"]), "", "L2-only estimators:", "",
-          _md(t["l2_estimators"]), ""]
+    L += shadow_section(data["shadow"], t)
     L += ["## Figures", ""]
     for name, cap in caps.items():
         L += [f"### {name.split('_', 1)[0]}. {name.split('_', 1)[1].replace('_', ' ')}", "",
@@ -262,6 +336,15 @@ def reference_caveats(t) -> list[str]:
                    "already lost that level, so mid0 sits beyond our price: spread captured is negative and "
                    "adverse correspondingly smaller. Net PnL at a horizon does not depend on mid0. The "
                    "`mid_with_order` variant (figure 11) puts our order back as the touch.")
+    su = t["spread_at_fill_summary"].set_index(["symbol", "population"])
+    for (sym, pop), r in su.iterrows():
+        if pop != "queue_aware" or (sym, "maker") not in su.index:
+            continue
+        out.append(f"- {sym}: {r['inside_per_fill']:.0%} of queue-aware fills had our price inside the recorded best "
+                   "on our side (alone at a level the real book had left); the median pre-fill spread is "
+                   f"{r['median_spread_ticks']:g} ticks for queue-aware fills vs "
+                   f"{su.loc[(sym, 'maker'), 'median_spread_ticks']:g} for real maker fills. No real order rested at that price, "
+                   "and the simulator cannot model other makers reacting to ours (figure 13).")
     sr = t["sim_runs"]
     for r in sr[sr["run"].str.endswith(f"|{LATENCY_NS // MS}ms")].to_dict("records"):
         out.append(f"- {r['run'].split('|')[0]}: the D10 headline (`cross_fills`) and `stop` settle "

@@ -4,7 +4,17 @@
     python scripts/shadow_validation.py --force
 
 Tracks every genuinely new real order that joined the touch with the simulator's QueueTracker (toxicflow/shadow.py)
-and compares its predictions with the event log's labels. Writes, under --out (default data/derived/shadow/):
+and compares its predictions with the event log's labels. The test is BLIND (D40): the tracker never sees the
+tracked order's own events and predicts fills from raw trade prints and the queue ahead only, so it cannot copy the
+truth. A second replay runs a deliberately wrong tracker (cancels behind the order move it forward) as a negative
+control, and every fill is checked against the raw trade feed with an independent parser (scripts/shadow_audit.py).
+
+Fill-time agreement: the predicted first fill is in the same exchange microsecond as the real one. Trade prints are
+stamped to the µs while L3 items carry ns, so a blind tracker cannot tell two items of one µs apart; agreement on the
+exact item is reported as well. Orders with an own reduction the matcher could not label (trade feed unhealthy) are
+excluded from scoring.
+
+Writes, under --out (default data/derived/shadow/):
 
     shadow_results.parquet  one row per tracked order: outcome bucket, true and predicted first-fill time and
                             filled quantity, qty_ahead checks and divergences, the three L2-only estimates
@@ -12,14 +22,16 @@ and compares its predictions with the event log's labels. Writes, under --out (d
                             disagreement with a one-line diagnosis, and the gate
     provenance.json
 
-Gate: >= 99% first-fill-time agreement on orders that were filled, and zero unexplained qty_ahead divergences.
-The script exits non-zero when the gate fails.
+Gate: >= 99% first-fill-time agreement on orders that were filled, zero qty_ahead divergences, and the negative
+control caught (it fails the same test). The script exits non-zero when the gate fails.
 """
 
 import argparse
 import json
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # import toxicflow
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import build_event_log
+import shadow_audit
 import valid_intervals
 from toxicflow.conventions import CONFIG, GAP_NS, SYMBOLS
 from toxicflow.execsim.reader import RecordingReader
@@ -37,7 +50,9 @@ from toxicflow.execsim.trades import TradeIndex
 from toxicflow.kraken.config import DATA_DIR
 from toxicflow.parquet_io import content_hash, write_table
 from toxicflow.provenance import is_current, write_provenance
-from toxicflow.shadow import L2_RULES, ShadowRunner, outcome
+from toxicflow.conventions import US
+from toxicflow.execsim.queue_tracker import QueueTracker
+from toxicflow.shadow import L2_RULES, CancelsBehindAdvance, ShadowRunner, outcome
 
 STAGE = "shadow"
 DEFAULT_OUT = DATA_DIR / "derived" / "shadow"
@@ -54,7 +69,8 @@ def rows(shadows) -> pd.DataFrame:
             "end_ts_ns": s.end_ts, "true_first_fill_ts_ns": s.true_first_fill_ts, "true_filled": float(s.true_filled),
             "true_fill_msg_id": s.true_fill_pos, "pred_first_fill_ts_ns": s.pred_first_fill_ts,
             "pred_filled": float(s.pred_filled), "pred_fill_msg_id": s.pred_fill_pos,
-            "ahead_checks": s.checks, "ahead_divergences": len(s.divergences),
+            "ahead_checks": s.checks, "ahead_divergences": len(s.divergences), "ambiguous": s.ambiguous,
+            "unexplained_prints": s.unexplained_prints,
             "first_divergence": None if not s.divergences else
             f"ts={s.divergences[0][0]} msg={s.divergences[0][1]} tracker={s.divergences[0][2]} true={s.divergences[0][3]}",
         }
@@ -69,48 +85,88 @@ def rows(shadows) -> pd.DataFrame:
     return df.sort_values(["symbol", "add_msg_id", "order_id"]).reset_index(drop=True)
 
 
+def _same_us(a, b) -> pd.Series:
+    return ((a // US) == (b // US)).fillna(False).astype(bool)
+
+
 def diagnose(r) -> str:
     t, p = r["true_first_fill_ts_ns"], r["pred_first_fill_ts_ns"]
     if r["ahead_divergences"]:
         return f"qty_ahead diverged first at {r['first_divergence']}"
     if pd.isna(p):
-        return "real order filled but the tracker never reached the front with a fill-labeled reduction"
+        return "real order filled but no print reached the tracker's order (queue ahead not empty)"
     if pd.isna(t):
         return f"tracker predicted a fill at msg {r['pred_fill_msg_id']}; the real order was not filled ({r['end_reason']})"
-    if p < t:
-        return (f"tracker filled at msg {r['pred_fill_msg_id']}, {(t - p) / 1e6:.3f} ms before the real fill: a "
-                "fill-labeled reduction reached the tracker first (an order behind ours executed first)")
-    return f"tracker filled at msg {r['pred_fill_msg_id']}, {(p - t) / 1e6:.3f} ms after the real fill"
+    qty = f"filled {r['pred_filled']:g} predicted vs {r['true_filled']:g} real ({r['end_reason']})"
+    if p // US == t // US:
+        return f"first fill in the same µs (msg {r['pred_fill_msg_id']} vs {r['true_fill_msg_id']}); {qty}"
+    when = "before" if p < t else "after"
+    return f"tracker filled at msg {r['pred_fill_msg_id']}, {abs(t - p) / 1e6:.3f} ms {when} the real fill; {qty}"
 
 
-def report(df: pd.DataFrame) -> dict:
-    out = {"symbols": {}, "disagreements": []}
-    for sym, d in df.groupby("symbol"):
-        s = {"orders": int(len(d)), "buckets": {}}
-        for b, g in d.groupby("outcome"):
+def score(df: pd.DataFrame) -> dict:
+    """Per symbol and outcome bucket: N and exact disagreement counts (the module docstring's definitions)."""
+    d = df[~df["ambiguous"].astype(bool)]
+    out = {"symbols": {}}
+    for sym, g0 in d.groupby("symbol"):
+        s = {"orders": int(len(g0)), "buckets": {}}
+        for b in ("filled", "partial", "canceled", "resting"):
+            g = g0[g0["outcome"] == b]
+            if g.empty:
+                continue
             filled = g[g["true_filled"] > 0]
-            same_time = (filled["pred_first_fill_ts_ns"] == filled["true_first_fill_ts_ns"]).fillna(False)
-            same_msg = (filled["pred_fill_msg_id"] == filled["true_fill_msg_id"]).fillna(False)
             unfilled = g[g["true_filled"] == 0]
+            same_us = _same_us(filled["pred_first_fill_ts_ns"], filled["true_first_fill_ts_ns"])
+            exact = (filled["pred_first_fill_ts_ns"] == filled["true_first_fill_ts_ns"]).fillna(False)
+            same_msg = (filled["pred_fill_msg_id"] == filled["true_fill_msg_id"]).fillna(False)
+            same_qty = np.isclose(filled["pred_filled"], filled["true_filled"], rtol=0, atol=1e-12)
+            false = int(unfilled["pred_first_fill_ts_ns"].notna().sum())
+            nf = len(filled)
             s["buckets"][b] = {
-                "n": int(len(g)),
-                "with_fills": int(len(filled)),
-                "fill_time_agreement": None if not len(filled) else float(same_time.mean()),
-                "fill_msg_agreement": None if not len(filled) else float(same_msg.mean()),
-                "fill_qty_agreement": None if not len(filled) else float(
-                    (np.isclose(filled["pred_filled"], filled["true_filled"])).mean()),
-                "false_fills_on_unfilled": int(unfilled["pred_first_fill_ts_ns"].notna().sum()),
+                "n": int(len(g)), "with_fills": int(nf), "unfilled": int(len(unfilled)),
+                "fill_time_agreement": None if not nf else float(same_us.mean()),
+                "fill_time_disagreements": int(nf - same_us.sum()),
+                "exact_item_agreement": None if not nf else float(exact.mean()),
+                "fill_msg_agreement": None if not nf else float(same_msg.mean()),
+                "fill_qty_agreement": None if not nf else float(same_qty.mean()),
+                "fill_qty_disagreements": int(nf - same_qty.sum()),
+                "missed_fills": int(filled["pred_first_fill_ts_ns"].isna().sum()),
+                "false_fills_on_unfilled": false,
+                "predicted_no_fill": None if not len(unfilled) else float(1 - false / len(unfilled)),
             }
-        s["ahead_checks"] = int(d["ahead_checks"].sum())
-        s["ahead_divergences"] = int(d["ahead_divergences"].sum())
-        s["orders_with_divergence"] = int((d["ahead_divergences"] > 0).sum())
-        # L2-only estimators against the truth, over orders that were watched to an outcome (filled or cancelled)
-        judged = d[d["outcome"].isin(["filled", "partial", "canceled"])]
+        s["ahead_checks"] = int(g0["ahead_checks"].sum())
+        s["ahead_divergences"] = int(g0["ahead_divergences"].sum())
+        s["orders_with_divergence"] = int((g0["ahead_divergences"] > 0).sum())
+        out["symbols"][sym] = s
+    filled = d[d["true_filled"] > 0]
+    agree = _same_us(filled["pred_first_fill_ts_ns"], filled["true_first_fill_ts_ns"])
+    nf = len(filled)
+    out["summary"] = {
+        "scored": int(len(d)), "excluded_ambiguous": int(len(df) - len(d)), "filled_orders": int(nf),
+        "fill_time_agreement": float(agree.mean()) if nf else None,
+        "fill_time_disagreements": int(nf - agree.sum()),
+        "exact_item_agreement": float((filled["pred_first_fill_ts_ns"] == filled["true_first_fill_ts_ns"])
+                                      .fillna(False).mean()) if nf else None,
+        "fill_qty_agreement": float(np.isclose(filled["pred_filled"], filled["true_filled"], rtol=0,
+                                               atol=1e-12).mean()) if nf else None,
+        "false_fills": int(((d["true_filled"] == 0) & d["pred_first_fill_ts_ns"].notna()).sum()),
+        "ahead_checks": int(d["ahead_checks"].sum()), "ahead_divergences": int(d["ahead_divergences"].sum()),
+    }
+    out["summary"]["pass"] = bool(nf and out["summary"]["fill_time_agreement"] >= GATE_AGREEMENT
+                                  and out["summary"]["ahead_divergences"] == 0)
+    return out
+
+
+def report(df: pd.DataFrame, control: pd.DataFrame | None = None, raw: dict | None = None) -> dict:
+    out = score(df)
+    d = df[~df["ambiguous"].astype(bool)]
+    # L2-only estimators against the truth, over orders that were watched to an outcome (filled or cancelled)
+    for sym, g in d.groupby("symbol"):
+        judged = g[g["outcome"].isin(["filled", "partial", "canceled"])]
         truth = judged["true_filled"] > 0
         est = {}
         for rule in L2_RULES:
             pred = judged[f"l2_{rule}_first_fill_ts_ns"].notna()
-            # only up to the real order's end: a cancelled order cannot be filled after it left
             dt = (judged[f"l2_{rule}_first_fill_ts_ns"] - judged["true_first_fill_ts_ns"]).dropna() / 1e6
             est[rule] = {
                 "fill_prob_pred": float(pred.mean()) if len(judged) else None,
@@ -121,36 +177,58 @@ def report(df: pd.DataFrame) -> dict:
                 "time_to_fill_error_ms_median": float(dt.median()) if len(dt) else None,
                 "time_to_fill_abs_error_ms_median": float(dt.abs().median()) if len(dt) else None,
             }
-        s["l2_estimators"] = est
-        out["symbols"][sym] = s
-    filled = df[df["true_filled"] > 0]
-    agree = (filled["pred_first_fill_ts_ns"] == filled["true_first_fill_ts_ns"]).fillna(False)
-    bad = df[(df["true_filled"] > 0) & ~agree.reindex(df.index, fill_value=True) | (df["ahead_divergences"] > 0)
-             | ((df["true_filled"] == 0) & df["pred_first_fill_ts_ns"].notna() & df["outcome"].isin(["canceled"]))]
-    for _, r in bad.iterrows():
-        out["disagreements"].append({"symbol": r["symbol"], "order_id": r["order_id"], "add_ts_ns": int(r["add_ts_ns"]),
-                                     "outcome": r["outcome"], "diagnosis": diagnose(r)})
-    agreement = float(agree.mean()) if len(filled) else None
+        out["symbols"][sym]["l2_estimators"] = est
+    filled = d["true_filled"] > 0
+    agree = _same_us(d["pred_first_fill_ts_ns"], d["true_first_fill_ts_ns"])
+    qty_ok = np.isclose(d["pred_filled"], d["true_filled"], rtol=0, atol=1e-12)
+    bad = d[(filled & (~agree | ~qty_ok)) | (d["ahead_divergences"] > 0) | (~filled & d["pred_first_fill_ts_ns"].notna())]
+    out["disagreements"] = [{"symbol": r["symbol"], "order_id": r["order_id"], "add_ts_ns": int(r["add_ts_ns"]),
+                             "outcome": r["outcome"], "diagnosis": diagnose(r)} for _, r in bad.iterrows()]
+    sm = out["summary"]
+    out["control"] = None if control is None else score(control)
+    detected = None if control is None else not out["control"]["summary"]["pass"]
     out["gate"] = {
-        "filled_orders": int(len(filled)), "fill_time_agreement": agreement,
-        "ahead_divergences": int(df["ahead_divergences"].sum()),
-        "pass": bool(agreement is not None and agreement >= GATE_AGREEMENT and df["ahead_divergences"].sum() == 0),
+        "filled_orders": sm["filled_orders"], "fill_time_agreement": sm["fill_time_agreement"],
+        "fill_time_disagreements": sm["fill_time_disagreements"], "exact_item_agreement": sm["exact_item_agreement"],
+        "fill_qty_agreement": sm["fill_qty_agreement"], "false_fills": sm["false_fills"],
+        "ahead_divergences": sm["ahead_divergences"], "control_detected": detected,
+        "pass": bool(sm["pass"] and detected is not False),
     }
+    out["raw_feed"] = raw
     return out
 
 
 def markdown(rep: dict) -> str:
-    lines = ["# Shadow-order validation", ""]
-    g = rep["gate"]
-    lines += [f"Gate: **{'PASS' if g['pass'] else 'FAIL'}**. First-fill-time agreement on {g['filled_orders']:,} "
-              f"filled orders: {g['fill_time_agreement']:.4%}; qty_ahead divergences: {g['ahead_divergences']}.", ""]
-    lines += ["| symbol | bucket | orders | with fills | fill-time agreement | fill-qty agreement | false fills |",
-              "|---|---|---|---|---|---|---|"]
+    g, sm = rep["gate"], rep["summary"]
+    lines = ["# Shadow-order validation (blind)", ""]
+    lines += [f"Gate: **{'PASS' if g['pass'] else 'FAIL'}**. First-fill-time agreement (same exchange µs) on "
+              f"{g['filled_orders']:,} filled orders: {g['fill_time_agreement']:.4%} ({g['fill_time_disagreements']:,} "
+              f"disagreements; same L3 item: {g['exact_item_agreement']:.2%}); filled quantity "
+              f"{g['fill_qty_agreement']:.4%}; false fills on unfilled orders {g['false_fills']:,}; qty_ahead "
+              f"divergences {g['ahead_divergences']:,} in {sm['ahead_checks']:,} checks. Negative control caught: "
+              f"{g['control_detected']}.", ""]
+    lines += ["| symbol | bucket | N | with real fill | fill-time disagreements | fill-qty disagreements | missed | "
+              "unfilled | false fills | predicted no fill |", "|---|---|---|---|---|---|---|---|---|---|"]
     for sym, s in rep["symbols"].items():
         for b, v in s["buckets"].items():
-            fa = "-" if v["fill_time_agreement"] is None else f"{v['fill_time_agreement']:.4%}"
-            qa = "-" if v["fill_qty_agreement"] is None else f"{v['fill_qty_agreement']:.4%}"
-            lines.append(f"| {sym} | {b} | {v['n']:,} | {v['with_fills']:,} | {fa} | {qa} | {v['false_fills_on_unfilled']} |")
+            pn = "-" if v["predicted_no_fill"] is None else f"{v['predicted_no_fill']:.4%}"
+            lines.append(f"| {sym} | {b} | {v['n']:,} | {v['with_fills']:,} | {v['fill_time_disagreements']:,} | "
+                         f"{v['fill_qty_disagreements']:,} | {v['missed_fills']:,} | {v['unfilled']:,} | "
+                         f"{v['false_fills_on_unfilled']:,} | {pn} |")
+    c = rep.get("control")
+    if c:
+        cs = c["summary"]
+        lines += ["", "Negative control (cancels behind the order move it forward): fill-time agreement "
+                  f"{'-' if cs['fill_time_agreement'] is None else format(cs['fill_time_agreement'], '.2%')} "
+                  f"({cs['fill_time_disagreements']:,} disagreements), false fills "
+                  f"{cs['false_fills']:,}, qty_ahead divergences {cs['ahead_divergences']:,}."]
+    sel = rep.get("selection", {})
+    lines += ["", "Excluded before scoring: " + ", ".join(
+        f"{k.removeprefix('excluded_').replace('_', ' ')} {v:,}" for k, v in sorted(sel.items())
+        if k.startswith("excluded_")) + f", own reduction the matcher could not label {sm['excluded_ambiguous']:,}."]
+    if rep.get("raw_feed"):
+        lines += ["", "Raw trade feed (independent parser): " + "; ".join(
+            f"{k} fills {sum(v.values()):,}, lined up {v.get('ok', 0):,}" for k, v in rep["raw_feed"].items()) + "."]
     lines += ["", "qty_ahead: " + "; ".join(f"{sym} {s['ahead_checks']:,} checks, {s['ahead_divergences']} divergences"
                                         for sym, s in rep["symbols"].items()), ""]
     lines += ["## L2-only estimators (orders watched to an outcome)", "",
@@ -168,25 +246,49 @@ def markdown(rep: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _replay(l3, pub, symbols, control: bool):
+    validity = valid_intervals.run(l3, pub, valid_intervals.DEFAULT_OUT, symbols, quiet=True)
+    runner = ShadowRunner(TradeIndex.from_files(pub, symbols, gap_ns=GAP_NS), validity, symbols, blind=True,
+                          tracker_cls=CancelsBehindAdvance if control else QueueTracker)
+    for rec in RecordingReader(files=l3, stream="l3", gap_ns=GAP_NS):
+        runner.feed(rec)
+    done = runner.finish()
+    fills = [(s.symbol, s.side.book_side, str(s.price), kind, ts, str(q)) for s in done if not s.ambiguous
+             for kind, lst in (("real", s.true_fills), ("predicted", s.pred_fills)) for ts, _, q in lst]
+    return rows(done), dict(runner.stats), fills
+
+
+def raw_check(fills, prints) -> dict:
+    out: dict = {}
+    for sym, side, price, kind, ts, q in fills:
+        k = shadow_audit.lines_up(prints, sym, side, Decimal(price), ts, Decimal(q))
+        out.setdefault(kind, {}).setdefault(k, 0)
+        out[kind][k] += 1
+    return out
+
+
 def run(l3, pub, out: Path = DEFAULT_OUT, symbols=SYMBOLS, force: bool = False, quiet: bool = False) -> dict:
     build_event_log.run(l3, pub, symbols=symbols, quiet=quiet)
     validity = valid_intervals.run(l3, pub, valid_intervals.DEFAULT_OUT, symbols, quiet=True)
     inputs = [*l3, *pub, valid_intervals.DEFAULT_OUT]
-    cfg = {"symbols": list(symbols), "gap_ns": GAP_NS, "gate": GATE_AGREEMENT, "conventions": CONFIG.as_dict()}
+    cfg = {"symbols": list(symbols), "gap_ns": GAP_NS, "gate": GATE_AGREEMENT, "mode": "blind+control",
+           "conventions": CONFIG.as_dict()}
     if not force and (out / "shadow_report.json").exists() and is_current(out, STAGE, cfg, inputs, code=[__file__]):
         if not quiet:
             print(f"shadow: up to date in {out}", file=sys.stderr)
         return json.loads((out / "shadow_report.json").read_text())
     t0 = time.time()
-    runner = ShadowRunner(TradeIndex.from_files(pub, symbols, gap_ns=GAP_NS), validity, symbols)
-    for rec in RecordingReader(files=l3, stream="l3", gap_ns=GAP_NS):
-        runner.feed(rec)
-    df = rows(runner.finish())
+    del validity  # each replay process loads it
+    with ProcessPoolExecutor(max_workers=2) as ex:
+        blind = ex.submit(_replay, l3, pub, list(symbols), False)
+        ctrl = ex.submit(_replay, l3, pub, list(symbols), True)
+        prints = shadow_audit.raw_prints(pub, set(symbols))
+        (df, stats, fills), (cdf, _, _) = blind.result(), ctrl.result()
     out.mkdir(parents=True, exist_ok=True)
     table = pa.Table.from_pandas(df, preserve_index=False)
     write_table(table, out / "shadow_results.parquet")
-    rep = report(df)
-    rep["selection"] = dict(runner.stats)
+    rep = report(df, cdf, raw_check(fills, prints))
+    rep["selection"] = stats
     (out / "shadow_report.json").write_text(json.dumps(rep, indent=2, sort_keys=True) + "\n")
     (out / "shadow_report.md").write_text(markdown(rep))
     write_provenance(out, cfg, inputs, stage=STAGE, code=[__file__], extra={"rows": len(df), "content_hash": content_hash(table),
@@ -204,7 +306,7 @@ def main(argv=None) -> None:
     args = parser.parse_args(argv)
     l3, pub = build_event_log.raw_files()
     rep = run(l3, pub, args.out, args.symbols, args.force)
-    print(markdown(rep).split("## Disagreements")[0])
+    print(markdown(rep).split("## L2-only")[0])
     print(f"{len(rep['disagreements'])} disagreements (see {args.out / 'shadow_report.md'})")
     if not rep["gate"]["pass"]:
         sys.exit("shadow gate FAILED")

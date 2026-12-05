@@ -728,7 +728,7 @@ Headline (volume-weighted, bps of `mid0`, 95% block-bootstrap CIs; simulated fil
 | One trade-attribution matcher | `toxicflow/execsim/trades.py::Attributor` (D29) |
 | One book layer | BookQuery over the event log (M4, D36); the simulator's `SimL3Book` is checked against it at every arrival and fill (M5 parity) |
 | Duplicates the review listed | deleted (M2–M4, M8, M10) |
-| Shadow gate | **PASS**: 100% first-fill-time agreement on 20,768 filled real orders, 0 `qty_ahead` divergences (M6) |
+| Shadow gate | **PASS, blind (D40)**: 99.995% same-µs first-fill agreement on 20,766 filled real orders (1 disagreement), 1 false fill, 0 `qty_ahead` divergences; the wrong-tracker control is caught. The M6 figure (100%) was circular; see the shadow audit follow-up. |
 | 100 ms queue-aware fills | 25,048 (BTC) and 31,452 (ETH) filled orders, invariants asserted on every order (M7) |
 | `make report` from clean `data/derived`, `data/sim`, `data/reports` | **PASS.** From empty directories: 9,711 s wall (2 h 42 min); `/usr/bin/time` max RSS 14.4 GiB. Stages: validity 381 s, event log 433 s, shadow 397 s, sim 8,431 s (all four latencies in parallel), makers 32 s, markouts 28 s, report 6 s. Outputs are byte-identical to the earlier run: sim `orders` `7f14d05a…` and `fill_slices` `f196daa4…`, the markouts and makers files, and the report `tables_sha256` `bb5f9f0e…`. `figures.py` was edited while that run was going, so the provenance guard marked the report stale, and the next `make report` rebuilt only the report (6 s) |
 | Provenance in every output directory | validity, eventlog, shadow, sim, makers, markouts, report |
@@ -754,14 +754,15 @@ pre-fill mid, 95% block-bootstrap CIs; simulated fills at 100 ms, queue-aware se
 
 | symbol | population | fills | half-spread (bps) | adverse 100ms | adverse 1s | adverse 10s | net 100ms | net 1s | net 10s | break-even | toxic share 1s | thin |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| BTC/USD | queue-aware (sim) | 62,064 | 0.14 [0.14, 0.15] | -0.38 [-0.40, -0.35] | -0.52 [-0.55, -0.48] | -0.74 [-0.81, -0.68] | -0.46 [-0.49, -0.44] | -0.61 [-0.64, -0.57] | -0.83 [-0.90, -0.77] | 10ms | 56.4% [54.1%, 58.8%] |  |
+| BTC/USD | queue-aware (sim) | 62,064 | 0.14 [0.14, 0.15] | -0.38 [-0.40, -0.35] | -0.52 [-0.55, -0.48] | -0.74 [-0.81, -0.68] | -0.46 [-0.49, -0.44] | -0.61 [-0.64, -0.57] | -0.83 [-0.90, -0.77] | no break-even (net < 0 at fill) | 56.4% [54.1%, 58.8%] |  |
 | BTC/USD | naive (sim) | 36,461 | 0.01 [0.01, 0.01] | -0.17 [-0.19, -0.16] | -0.22 [-0.24, -0.19] | -0.28 [-0.31, -0.24] | -0.16 [-0.18, -0.14] | -0.20 [-0.23, -0.18] | -0.26 [-0.30, -0.23] | 10ms | 31.1% [28.8%, 33.5%] |  |
 | BTC/USD | real maker fills | 40,982 | 0.18 [0.12, 0.24] | -0.28 [-0.36, -0.22] | -0.58 [-0.75, -0.43] | -0.91 [-1.29, -0.58] | -0.10 [-0.19, -0.01] | -0.40 [-0.55, -0.25] | -0.74 [-1.14, -0.40] | 50ms | 43.3% [36.5%, 50.1%] |  |
-| ETH/USD | queue-aware (sim) | 37,435 | 0.38 [0.36, 0.39] | -0.51 [-0.53, -0.48] | -0.68 [-0.72, -0.65] | -0.83 [-0.89, -0.77] | -0.74 [-0.77, -0.71] | -0.92 [-0.96, -0.88] | -1.07 [-1.13, -1.01] | 10ms | 45.1% [43.4%, 46.7%] |  |
-| ETH/USD | naive (sim) | 32,125 | 0.03 [0.03, 0.03] | -0.48 [-0.52, -0.45] | -0.60 [-0.65, -0.55] | -0.69 [-0.78, -0.61] | -0.73 [-0.78, -0.68] | -0.85 [-0.91, -0.79] | -0.95 [-1.04, -0.85] | 10ms | 49.4% [47.0%, 51.9%] |  |
+| ETH/USD | queue-aware (sim) | 37,435 | 0.38 [0.36, 0.39] | -0.51 [-0.53, -0.48] | -0.68 [-0.72, -0.65] | -0.83 [-0.89, -0.77] | -0.74 [-0.77, -0.71] | -0.92 [-0.96, -0.88] | -1.07 [-1.13, -1.01] | no break-even (net < 0 at fill) | 45.1% [43.4%, 46.7%] |  |
+| ETH/USD | naive (sim) | 32,125 | 0.03 [0.03, 0.03] | -0.48 [-0.52, -0.45] | -0.60 [-0.65, -0.55] | -0.69 [-0.78, -0.61] | -0.73 [-0.78, -0.68] | -0.85 [-0.91, -0.79] | -0.95 [-1.04, -0.85] | no break-even (net < 0 at fill) | 49.4% [47.0%, 51.9%] |  |
 | ETH/USD | real maker fills | 13,187 | 0.75 [0.48, 1.00] | -0.37 [-0.75, -0.04] | -0.80 [-1.51, -0.19] | -1.18 [-1.87, -0.49] | 0.38 [-0.19, 0.88] | -0.04 [-0.82, 0.68] | -0.40 [-1.16, 0.37] | 500ms | 40.5% [29.8%, 52.5%] |  |
 
 Read with the report's caveats.
+- Break-even column as corrected in the follow-up below.
 - Queue-aware `mid0` is the book before the fill message. For 67% (BTC) and 90% (ETH) of queue-aware
   volume, that book has already lost our level (`intercept` and `cross_arrival` fills), so
   spread captured is negative and adverse correspondingly smaller. Net does not depend on it.
@@ -781,7 +782,8 @@ Read with the report's caveats.
 - `origin/implementation` (`8dec6ca`): float-based starter code tested on synthetic data and superseded
   by `execsim`. Its one unique item is a placeholder `label_toxic` (relevant to Task 11).
 
-This branch (`fix/markout-pipeline`, 15 commits on `main`) is not pushed or merged.
+This branch (`fix/markout-pipeline`, 15 commits on `main`) was later fast-forwarded into `main` and pushed
+at the user's request.
 
 **Next steps toward Phase 3**
 1. **More data first.** Restart the collector on current code under a supervisor (review item A). Add a
@@ -793,7 +795,8 @@ This branch (`fix/markout-pipeline`, 15 commits on `main`) is not pushed or merg
 3. **Task 11 spec** (a document, before any feature code):
    - **Feature time:** fill time minus cancel latency.
    - **Label:** this study supports a binary toxic label at 1 s (adverse < −half-spread, D13). The
-     queue-aware toxic share is 45–56% and break-even is at 10 ms, so the label is not rare.
+     queue-aware toxic share is 45–56% and queue-aware net is already negative at the fill (no
+     break-even), so the label is not rare.
      Alternatively, regress on `adverse(1 s)`.
    - **Population:** queue-aware simulated fills are the target the strategy faces. Real maker fills
      are a selected population: they carry cancel skill.
@@ -814,3 +817,151 @@ This branch (`fix/markout-pipeline`, 15 commits on `main`) is not pushed or merg
    - cancel-on-signal, because fills vs cancels differ by 0.6–0.8 bps at 1 s;
    - the crossing rule's effect (`cross_fills` vs `stop`), which dominates ETH;
    - a placement rule other than join-best (latency barely matters under join-best).
+
+## Follow-up: headline figure break-even lines, N, and the spread at fill
+
+**What changed**
+- **Break-even lines (figure 1).** The dash-dot line was at minus the quoted half-spread, so the
+  caption's "net = 0" held only when spread captured equalled the quoted half-spread. It does not for
+  simulated fills. Each population's line is now at `fee − mean spread captured`. The value comes from
+  the PnL split, in the curve's weighting (new `breakeven` table), and the caption is corrected.
+- **No break-even.** Where mean spread captured − fee ≤ 0, the population has no line and no dotted
+  vertical. Its legend entry and the report say "no break-even (net < 0 at fill)". The headline table
+  uses the same rule (`study.breakeven`, D39 addendum). This changes three cells:
+  - BTC queue-aware: was 10 ms;
+  - ETH queue-aware: was 10 ms;
+  - ETH naive: was 10 ms.
+- **Real maker fills in figure 1** are weighted per fill. Figure 11 keeps volume weighting, and so does
+  the headline table. The PnL split has a `weighting` column: volume for every population, plus
+  per-fill rows for makers.
+- **One N.** Every legend and caption gives N as the fills with a markout at the shortest horizon
+  (`figures.n_fills`).
+- **Spread at fill (figure 13, report section "Quoted spread at fill").** Tables `spread_at_fill`
+  (histogram) and `spread_at_fill_summary`: quoted spread in the pre-fill book, in ticks, plus the
+  share of fills whose price was inside, at or behind the recorded best on our side.
+
+**Results (12 h, 100 ms)**
+
+| | BTC/USD | ETH/USD |
+|---|---|---|
+| queue-aware spread captured (bps, volume) | −0.09 [−0.09, −0.08] | −0.23 [−0.24, −0.22] |
+| naive spread captured | +0.01 (break-even 10 ms) | −0.25 (no break-even) |
+| real maker spread captured, per fill / volume | +0.08 (10 ms) / +0.18 (50 ms) | +0.17 (10 ms) / +0.75 (500 ms) |
+| queue-aware fills inside the recorded best (fills / volume) | 62.7% [60.0, 65.1] / 67.1% | 82.5% [80.7, 84.2] / 90.3% |
+| median quoted spread at fill (ticks): queue-aware / naive / maker | 12 / 1 / 1 | 13 / 1 / 1 |
+
+- Queue-aware fills inside the best are exactly the `intercept` and `cross_arrival` fills, and every
+  `level` fill is at the best. Only the simulated order rests at its price, so the recorded book is
+  wide there (p90 68 ticks on BTC) and `mid0` sits beyond our price.
+- Naive fills on ETH are inside the best 33% of the time: the book moved away between placement and
+  the print.
+- Real maker fills are always at the best.
+
+**Tests:** `tests/test_study.py` (10 in all). The break-even test now also covers net ≤ 0 at fill.
+Four tests are new:
+- the line equals fee − the PnL split's spread captured, in the figure's weighting;
+- no line, no vertical and the legend label when spread captured ≤ 0, with a positive control;
+- book position (inside / at / behind) is exact;
+- the spread tables sum correctly, and legend N = caption N = the spread table's fills.
+
+The figure-count assertion moved from 12 to 13 because figure 13 is new.
+
+## Follow-up: shadow validation audit (D40)
+
+**Finding: the M6 test was circular.**
+- **The tracker saw the order's own events.** `ShadowRunner` fed each tracker every event at its level, the
+  tracked order's own included.
+- **Predicted and true fills shared the matcher's labels.** Prediction and truth both took the fill quantity from
+  the same `Attributor` labels.
+- **Result:** once nothing was ahead, the order's own fill-labeled reduction *was* the predicted fill. The 100%
+  first-fill agreement held by construction. The test checked the queue bookkeeping (`qty_ahead`), not fill
+  prediction.
+
+**What changed**
+- **Blind mode (`ShadowRunner(blind=True)`).** The tracker never sees the order's own events, and predictions do
+  not use the matcher. Fills come from raw prints on our maker side and from the queue ahead (rule in D40). The
+  order's own events only end the observation window.
+- **Negative control (`CancelsBehindAdvance`).** A deliberately wrong tracker: a reduction behind the order at its
+  price is taken off the front of the queue ahead.
+- **The shadow stage runs both.** The blind test and the wrong tracker run in parallel. Every real and predicted
+  fill is checked against the raw trade feed with an independent parser (`json` + `Decimal`; no `TradeIndex`, no
+  matcher).
+  - **Gate:**
+    - at least 99% same-microsecond first-fill agreement;
+    - zero `qty_ahead` divergences;
+    - the control must fail the same test.
+  - **Shadow report:** N and exact disagreement counts per bar, exclusions, and a diagnosis for every disagreement.
+  - **Figure 12** shows N and the disagreement counts above each bar, the cancelled and resting buckets, and the
+    control (hatched).
+- **Four-way comparison.** `scripts/shadow_audit.py` (`make shadow-audit`) runs the original and blind modes, each
+  with and without the wrong tracker.
+
+**Results (12 h, both symbols)**
+
+Selection:
+- 6,189,539 adds; 2,331,676 new orders; 231,483 tracked; 231,417 scored.
+- Excluded before tracking:
+
+  | reason | orders |
+  |---|---|
+  | old timestamp | 2,558,920 |
+  | not at the touch | 2,100,193 |
+  | re-add after delete | 1,251,707 |
+  | returned from truncation | 47,236 |
+
+- 66 tracked orders were excluded from scoring because the matcher could not label an own reduction (trade feed
+  unhealthy).
+
+| variant | first fill, same µs (disagreements) | same L3 item | fill qty | false fills | qty_ahead divergences |
+|---|---|---|---|---|---|
+| as built (sees its own events) | 100% (0) | 100% | 100% | 0 | 0 |
+| **blind** | **99.995% (1)** | 50.32% | 99.87% | **1** | **0** of 1,623,857 checks |
+| as built, wrong tracker | 89.79% (2,121) | 76.31% | 96.09% | 5,772 | 725,977 |
+| blind, wrong tracker | 89.88% (2,102) | 47.13% | 95.88% | 5,773 | 725,977 |
+
+- **Tolerance.** Trade prints are stamped to the microsecond, while L3 items carry nanoseconds. A blind tracker
+  therefore cannot tell apart two items in one microsecond. All 10,317 exact-item disagreements are the prediction
+  landing in an earlier item of the same microsecond as the real fill.
+- **Per bar (blind):**
+  - filled orders: BTC 1 disagreement of 11,263 (118 ns early, across a microsecond boundary); ETH 0 of 3,831;
+  - partial: BTC 0 of 2,902 on time and 19 on quantity; ETH 0 of 2,770 on time and 7 on quantity;
+  - no fill predicted before the order left: cancelled BTC 78,292 of 78,292 and ETH 128,939 of 128,940;
+    still resting BTC 2,710 of 2,710 and ETH 709 of 709.
+- **Quantity disagreements.** All 26 over-predict. Twenty-four are orders partly filled and then deleted: the blind
+  rule gives them next-microsecond prints that followed the delete.
+- **Raw trade feed:**
+  - real fills: 29,417 of 29,417 line up;
+  - blind predicted fills: 29,288 of 29,289 line up. One is short, and one microsecond key is claimed by two
+    tracked orders beyond its prints.
+  - No fill has prints only on the wrong aggressor side.
+- **Negative control.** The wrong tracker is caught clearly by false fills (1 → 5,773) and by `qty_ahead`
+  (0 → 725,977). Same-microsecond fill-time agreement falls only from 99.995% to 89.9%. On its own, fill-time
+  agreement on filled orders is a weaker detector of this fault than false fills or `qty_ahead`.
+
+**Limits of what the blind test shows**
+- **The trade-to-item association is shared with the truth.** Truth labels and blind predictions both associate
+  prints with L3 items by the same measured window (the item's microsecond, or the next one). They do not share
+  code, but the raw-feed check cannot test that association.
+- **What the test does establish:**
+  - the tracker's queue ahead is exactly the set of orders the exchange executes first;
+  - cancels behind the order never reach it;
+  - every predicted fill lines up with real prints on the right side, at the right price, in sufficient quantity.
+- **Selection.** Orders that joined the touch as new orders only (231,483 of 2.3 M new orders).
+
+**First blind rule (superseded, reported for transparency).** It marked prints used even when nothing absorbed
+them, and it took next-microsecond prints in the current item. Results:
+- 49.48% exact-item agreement and 79.92% quantity agreement;
+- 3,961 fills missed: every one had prints consumed while orders were still ahead;
+- 6,187 predicted early, all by ≤ 1 µs.
+
+The corrected allocation (D40) uses no information the first rule lacked.
+
+**Tests:** `tests/test_shadow.py` (10, 5 new):
+- default mode feeds the order its own events; blind mode does not (a recording tracker);
+- blind fills from prints and the queue ahead;
+- prints from before the order existed are set aside;
+- a sweep's next-microsecond print goes to the right item;
+- the wrong tracker gives a false fill and a `qty_ahead` divergence.
+
+`test_report_gate_and_diagnoses` now runs blind and checks per-bar counts. It also checks that a control which is
+not caught fails the gate.

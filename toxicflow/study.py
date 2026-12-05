@@ -41,6 +41,12 @@ HEADLINE_HORIZONS = [horizon_label(h) for h in (100 * MS, S, 10 * S)]
 TOXIC_H = horizon_label(CONFIG.toxic_horizon_ns)
 COND_H = horizon_label(S)  # the horizon conditional splits are summarized at (their curves are in the table)
 MAIN = ("queue_aware", "naive", "maker")
+# Real maker fills in the headline figure are weighted per fill (a few large fills dominate the volume-weighted
+# curve; figure 11 keeps volume weighting); simulated fills have a fixed order size, so volume weighting is used.
+FIGURE_WEIGHTING = {"queue_aware": "volume", "naive": "volume", "maker": "per_fill"}
+NO_BREAKEVEN = "no break-even (net < 0 at fill)"
+SPREAD_BUCKETS = [(1, 1, "1"), (2, 2, "2"), (3, 4, "3-4"), (5, 9, "5-9"), (10, 19, "10-19"), (20, 49, "20-49"),
+                  (50, np.inf, "50+")]  # quoted spread at fill, ticks (inclusive bounds)
 
 
 @dataclass
@@ -119,10 +125,29 @@ def curve_rows(bs: BlockBootstrap, df: pd.DataFrame, sym: str, population: str, 
             for k, h in enumerate(H)]
 
 
-def breakeven(net: pd.DataFrame) -> str | None:
-    """First horizon at which the mean net markout is below zero (the average fill starts losing money)."""
+def breakeven(net: pd.DataFrame, net_at_fill: float | None = None) -> str | None:
+    """First horizon at which the mean net markout is below zero (the average fill starts losing money).
+    When the mean net at the fill itself (spread captured - fee) is <= 0 there is nothing to lose: NO_BREAKEVEN."""
+    if net_at_fill is not None and net_at_fill <= 0:
+        return NO_BREAKEVEN
     neg = net[net["value"] < 0].sort_values("horizon_ns")
     return None if neg.empty else str(neg.iloc[0]["horizon"])
+
+
+def book_position(df: pd.DataFrame) -> pd.Series:
+    """Our price against the recorded pre-fill best on our side (the mid0 book, D5): "inside" (better than the
+    best: we were alone at a level the real book had left), "at" or "behind". Exact in half ticks: for either
+    side, price better than our best <=> spread_captured_ticks < half_spread_ticks."""
+    d = np.rint(2 * (df["spread_captured_ticks"].to_numpy(float) - df["half_spread_ticks"].to_numpy(float)))
+    return pd.Series(np.where(np.isnan(d), None, np.where(d < 0, "inside", np.where(d == 0, "at", "behind"))),
+                     index=df.index)
+
+
+def spread_bucket(ticks: pd.Series) -> pd.Series:
+    out = pd.Series(None, index=ticks.index, dtype=object)
+    for lo, hi, lab in SPREAD_BUCKETS:
+        out[(ticks >= lo) & (ticks <= hi)] = lab
+    return out
 
 
 def _terciles(x: pd.Series) -> pd.Series:
@@ -137,7 +162,8 @@ def compute(data: dict) -> dict[str, pd.DataFrame]:
     symbols = sorted(set(pops["queue_aware"]["symbol"]) | set(pops["maker"]["symbol"]))
     t: dict[str, list] = {k: [] for k in ("curves", "headline", "pnl_split", "distribution", "concentration",
                                           "lorenz", "conditional_sim", "conditional_maker", "fill_rates",
-                                          "differences", "sim_vs_real")}
+                                          "differences", "sim_vs_real", "breakeven", "spread_at_fill",
+                                          "spread_at_fill_summary")}
     for sym in symbols:
         P = {k: v[v["symbol"] == sym].reset_index(drop=True) for k, v in pops.items()}
         bs = _plan(P, sym)
@@ -152,6 +178,7 @@ def compute(data: dict) -> dict[str, pd.DataFrame]:
             t["curves"] += curve_rows(bs, qa, sym, "queue_aware", variant, prefix)
         for weighting in ("per_fill", "per_event"):
             t["curves"] += curve_rows(bs, P["maker"], sym, "maker", "adverse", weighting=weighting)
+        t["curves"] += curve_rows(bs, P["maker"], sym, "maker", "net", "net_bps_", weighting="per_fill")
         t["curves"] += curve_rows(bs, qa, sym, "queue_aware", "adverse", weighting="per_fill")
         # headline numbers, PnL split, distributions, concentration
         for name in (*MAIN, "stop"):
@@ -167,22 +194,13 @@ def compute(data: dict) -> dict[str, pd.DataFrame]:
                     row.update({f"{kind}_{h}": e.value, f"{kind}_{h}_low": e.low, f"{kind}_{h}_high": e.high})
             e = bs.share(df["ts_ns"], df[f"toxic_{TOXIC_H}"], w)
             row.update({f"toxic_{TOXIC_H}": e.value, f"toxic_{TOXIC_H}_low": e.low, f"toxic_{TOXIC_H}_high": e.high})
-            net = pd.DataFrame([r for r in t["curves"] if r["symbol"] == sym and r["population"] == name
-                                and r["variant"] == "net" and r["weighting"] == "volume"])
-            row["breakeven"] = breakeven(net)
+            row["breakeven"] = _breakeven_row(t, bs, df, sym, name, "volume")["breakeven"]
             if "mechanism" in df:
                 for mech, share in (df.groupby("mechanism")["qty"].sum() / df["qty"].sum()).items():
                     row[f"share_{mech}"] = float(share)
             row["thin"] = bool(len(df) < 200 or len(np.unique(df["ts_ns"] // CONFIG.bootstrap_block_ns)) < 20)
             t["headline"].append(row)
-            for h in PNL_HORIZONS:
-                for part, col in (("spread_captured", "spread_captured_bps"), ("adverse", f"adverse_bps_{h}"),
-                                  ("net", f"net_bps_{h}")):
-                    t["pnl_split"].append(_est_row(bs.mean(df["ts_ns"], df[col], w), symbol=sym, population=name,
-                                                   horizon=h, part=part))
-                t["pnl_split"].append({"symbol": sym, "population": name, "horizon": h, "part": "fee",
-                                       "value": -CONFIG.fee_bps, "low": -CONFIG.fee_bps, "high": -CONFIG.fee_bps,
-                                       "n": len(df), "blocks": None, "thin": None})
+            t["pnl_split"] += pnl_rows(bs, df, sym, name, "volume")
             for h in H:
                 a = df[f"adverse_bps_{h}"]
                 ok = a.notna()
@@ -201,6 +219,29 @@ def compute(data: dict) -> dict[str, pd.DataFrame]:
                 pick = np.unique(np.linspace(0, len(cost) - 1, 201).astype(int))
                 t["lorenz"] += [{"symbol": sym, "population": name, "fill_share": float(share[i]),
                                  "cost_share": float(cum[i])} for i in pick]
+        # 1: the headline figure's real-maker curve is per fill; its PnL split and break-even line match it
+        t["pnl_split"] += pnl_rows(bs, P["maker"], sym, "maker", "per_fill")
+        _breakeven_row(t, bs, P["maker"], sym, "maker", "per_fill")
+        # 13: quoted spread at fill and our price against the recorded best (diagnostic for the mid0 reference)
+        for name in MAIN:  # the fills behind N everywhere: those with a markout at the shortest horizon
+            df = P[name][P[name][f"adverse_bps_{H[0]}"].notna()]
+            spread = 2 * df["half_spread_ticks"].astype(float)
+            pos = book_position(df)
+            b = spread_bucket(spread)
+            for _, _, lab in SPREAD_BUCKETS:
+                k = int((b == lab).sum())
+                t["spread_at_fill"].append({"symbol": sym, "population": name, "spread_ticks": lab, "fills": k,
+                                            "share": k / len(df) if len(df) else np.nan})
+            row = {"symbol": sym, "population": name, "fills": len(df), "mean_spread_ticks": float(spread.mean()),
+                   "median_spread_ticks": float(spread.median()), "p90_spread_ticks": float(spread.quantile(0.9)),
+                   "share_1_tick": float((spread == 1).mean())}
+            for where in ("inside", "at", "behind"):
+                row[f"share_{where}_best"] = float((pos == where).mean())
+            for weighting in ("per_fill", "volume"):
+                e = bs.share(df["ts_ns"], pos == "inside", _w(df, weighting))
+                row.update({f"inside_{weighting}": e.value, f"inside_{weighting}_low": e.low,
+                            f"inside_{weighting}_high": e.high})
+            t["spread_at_fill_summary"].append(row)
         # 5: conditional curves, simulated (queue-aware headline)
         o = orders[(orders["symbol"] == sym) & (orders["mode"] == "queue_aware") & (orders["latency_ns"] == LATENCY_NS)]
         qa = qa.merge(o[["order_id", "queue_ahead_qty", "arrival_ts_ns", "outcome"]], on="order_id", how="left")
@@ -286,11 +327,46 @@ def _run_order(item) -> tuple[str, int]:
     return sym, int(lat.removesuffix("ms"))
 
 
+def pnl_rows(bs: BlockBootstrap, df: pd.DataFrame, sym: str, name: str, weighting: str) -> list[dict]:
+    """spread captured + adverse(h) + fee = net(h), per unit of the weighting, at the PnL horizons."""
+    w, rows = _w(df, weighting), []
+    for h in PNL_HORIZONS:
+        for part, col in (("spread_captured", "spread_captured_bps"), ("adverse", f"adverse_bps_{h}"),
+                          ("net", f"net_bps_{h}")):
+            rows.append(_est_row(bs.mean(df["ts_ns"], df[col], w), symbol=sym, population=name,
+                                 weighting=weighting, horizon=h, part=part))
+        rows.append({"symbol": sym, "population": name, "weighting": weighting, "horizon": h, "part": "fee",
+                     "value": -CONFIG.fee_bps, "low": -CONFIG.fee_bps, "high": -CONFIG.fee_bps,
+                     "n": len(df), "blocks": None, "thin": None})
+    return rows
+
+
+def _breakeven_row(t: dict, bs: BlockBootstrap, df: pd.DataFrame, sym: str, name: str, weighting: str) -> dict:
+    """Mean net is 0 where adverse = fee - spread captured (both means in the curve's weighting; spread captured
+    is the PnL split's value). No line and no break-even horizon when spread captured - fee <= 0."""
+    sc = bs.mean(df["ts_ns"], df["spread_captured_bps"], _w(df, weighting))
+    net = pd.DataFrame([r for r in t["curves"] if r["symbol"] == sym and r["population"] == name
+                        and r["variant"] == "net" and r["weighting"] == weighting])
+    at_fill = sc.value - CONFIG.fee_bps
+    row = {"symbol": sym, "population": name, "weighting": weighting, "spread_captured": sc.value,
+           "spread_captured_low": sc.low, "spread_captured_high": sc.high, "fee": CONFIG.fee_bps,
+           "net_at_fill": at_fill, "adverse_at_net_zero": CONFIG.fee_bps - sc.value if at_fill > 0 else np.nan,
+           "breakeven": breakeven(net, at_fill)}
+    row["breakeven_ns"] = (int(net.loc[net["horizon"] == row["breakeven"], "horizon_ns"].iloc[0])
+                           if row["breakeven"] not in (None, NO_BREAKEVEN) else None)
+    t["breakeven"].append(row)
+    return row
+
+
 def shadow_table(rep: dict) -> pd.DataFrame:
+    """Per symbol and outcome bucket: the blind test's N, agreement and disagreement counts, and the negative
+    control's (prefix control_) on the same bucket."""
+    ctrl = (rep.get("control") or {}).get("symbols", {})
     rows = []
     for sym, s in rep["symbols"].items():
         for b, v in s["buckets"].items():
-            rows.append({"symbol": sym, "bucket": b, **v})
+            c = ctrl.get(sym, {}).get("buckets", {}).get(b, {})
+            rows.append({"symbol": sym, "bucket": b, **v, **{f"control_{k}": x for k, x in c.items()}})
     return pd.DataFrame(rows)
 
 

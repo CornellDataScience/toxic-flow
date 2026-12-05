@@ -14,6 +14,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
+from toxicflow import study  # noqa: E402
 from toxicflow.conventions import CONFIG, LATENCY_NS, LATENCY_SWEEP_NS, MS, S  # noqa: E402
 
 SURFACE, INK, INK2, GRID = "#ffffff", "#191919", "#666666", "#e6e6e6"
@@ -63,36 +64,52 @@ def _curve(t, sym, pop, variant="adverse", weighting="volume") -> pd.DataFrame:
     return c[(c["symbol"] == sym) & (c["population"] == pop) & (c["variant"] == variant) & (c["weighting"] == weighting)]
 
 
-def _n(t, sym, pop) -> int:
-    h = t["headline"]
-    r = h[(h["symbol"] == sym) & (h["population"] == pop)]
-    return int(r["fills"].iloc[0]) if len(r) else 0
+N_DEF = "N (fills with a markout at the shortest horizon; the N in every legend)"
+
+
+def n_fills(t, sym, pop) -> int:
+    """N as every legend and caption gives it: fills with a markout at the shortest horizon (the largest n on the
+    population's adverse curve; longer horizons drop fills whose window leaves valid data, tables/drops.csv)."""
+    c = _curve(t, sym, pop)
+    return int(c["n"].max()) if len(c) else 0
+
+
+def _be_label(r) -> str:
+    if r is None:
+        return ""
+    if r["breakeven"] == study.NO_BREAKEVEN:
+        return f"; {study.NO_BREAKEVEN}"
+    return f"; break-even {r['breakeven']}" if r["breakeven"] else "; net >= 0 at every horizon"
 
 
 def fig_headline(t):
     syms = _symbols(t)
-    fig, axes = _grid(len(syms))
+    fig, axes = _grid(len(syms), 6.5, 4.6)
+    be = t["breakeven"].set_index(["symbol", "population", "weighting"])
     for ax, sym in zip(axes, syms):
-        hl = t["headline"][t["headline"]["symbol"] == sym].set_index("population")
-        for pop in ("queue_aware", "naive", "maker"):
-            d = _curve(t, sym, pop)
-            _band(ax, d, POP_COLOR[pop], f"{POP_LABEL[pop]} (N={_n(t, sym, pop):,})")
-            be = hl.loc[pop, "breakeven"] if pop in hl.index else None
-            if isinstance(be, str):
-                x = d.loc[d["horizon"] == be, "horizon_ns"]
-                if len(x):
-                    ax.axvline(int(x.iloc[0]), color=POP_COLOR[pop], linewidth=0.8, linestyle=":")
-            hs = hl.loc[pop, "half_spread"] if pop in hl.index else np.nan
-            if np.isfinite(hs):
-                ax.axhline(-hs, color=POP_COLOR[pop], linewidth=0.8, linestyle="-.")
+        for pop in study.MAIN:
+            w = study.FIGURE_WEIGHTING[pop]
+            d = _curve(t, sym, pop, weighting=w)
+            r = be.loc[(sym, pop, w)] if (sym, pop, w) in be.index else None
+            _band(ax, d, POP_COLOR[pop], f"{POP_LABEL[pop]}, {w.replace('_', '-')} (N={n_fills(t, sym, pop):,})"
+                  + _be_label(r))
+            if r is None or not np.isfinite(r["adverse_at_net_zero"]):
+                continue  # mean spread captured <= fee: net is already negative at the fill
+            ax.axhline(r["adverse_at_net_zero"], color=POP_COLOR[pop], linewidth=0.8, linestyle="-.")
+            if r["breakeven_ns"] is not None and np.isfinite(r["breakeven_ns"]):
+                ax.axvline(int(r["breakeven_ns"]), color=POP_COLOR[pop], linewidth=0.8, linestyle=":")
         _log_axis(ax, t["curves"]["horizon_ns"])
         ax.set_title(sym)
         ax.set_ylabel("adverse (bps of mid0; + = favorable)")
-        ax.legend(loc="lower left")
-    cap = (f"Headline markout curves: mean adverse(h), {HEADLINE}; real maker fills at their own fill times. Bands: "
-           f"95 % block bootstrap (D14). Dash-dot lines: minus each population's mean half-spread (where net = 0 "
-           f"before fees). Dotted verticals: break-even horizon (first horizon with mean net < 0, fee "
-           f"{CONFIG.fee_bps:g} bps).")
+        ax.legend(loc="lower left", fontsize=7)
+    cap = (f"Headline markout curves: mean adverse(h), mid reference (D5). Simulated fills ({LATENCY_NS // MS} ms "
+           "latency) volume-weighted; real maker fills weighted per fill, at their own fill times (figure 11 has "
+           "them volume-weighted). Bands: 95 % block bootstrap (D14). Dash-dot lines: fee minus the population's "
+           "mean spread captured (the PnL-split value in the curve's weighting), the adverse level at which mean "
+           f"net = 0 (fee {CONFIG.fee_bps:g} bps); a curve below its line has negative mean net. Dotted verticals: "
+           "break-even horizon, the first horizon with mean net < 0. A population whose mean spread captured is "
+           f"<= the fee has neither and is labeled \"{study.NO_BREAKEVEN}\": its pre-fill reference (mid0) already "
+           "sits beyond our price (figure 13). Longer horizons average only fills with a markout there.")
     return fig, cap
 
 
@@ -102,7 +119,7 @@ def fig_pnl_split(t):
     fig, axes = _grid(len(syms), 7, 4.6)
     parts = [("spread_captured", "#257de0"), ("adverse", "#ec4647"), ("fee", "#9c9c9c")]
     for ax, sym in zip(axes, syms):
-        d = ps[ps["symbol"] == sym]
+        d = ps[(ps["symbol"] == sym) & (ps["weighting"] == "volume")]
         labels, xs, x = [], [], 0
         for pop in ("queue_aware", "naive", "maker"):
             x_start = x
@@ -286,7 +303,7 @@ def fig_sim_vs_real(t):
         axes = grid[j][2:]
         ax = axes[0]
         for pop in ("queue_aware", "maker_joined_best", "maker"):
-            _band(ax, _curve(t, sym, pop), POP_COLOR[pop], f"{POP_LABEL[pop]} (N={_n_any(t, sym, pop):,})")
+            _band(ax, _curve(t, sym, pop), POP_COLOR[pop], f"{POP_LABEL[pop]} (N={n_fills(t, sym, pop):,})")
         _log_axis(ax, t["curves"]["horizon_ns"])
         ax.set_title(f"{sym}: markouts")
         ax.set_ylabel("adverse (bps)")
@@ -308,11 +325,6 @@ def fig_sim_vs_real(t):
     return fig, cap
 
 
-def _n_any(t, sym, pop) -> int:
-    c = _curve(t, sym, pop)
-    return int(c["n"].max()) if len(c) else 0
-
-
 def _fmt(v, f) -> str:
     return "-" if v is None or (isinstance(v, float) and not np.isfinite(v)) else format(v, f)
 
@@ -322,7 +334,7 @@ def fig_fills_vs_cancels(t):
     fig, axes = _grid(len(syms))
     for ax, sym in zip(axes, syms):
         for pop in ("maker", "cancels"):
-            _band(ax, _curve(t, sym, pop), POP_COLOR[pop], f"{POP_LABEL[pop]} (N={_n_any(t, sym, pop):,})")
+            _band(ax, _curve(t, sym, pop), POP_COLOR[pop], f"{POP_LABEL[pop]} (N={n_fills(t, sym, pop):,})")
         _log_axis(ax, t["curves"]["horizon_ns"])
         ax.set_title(sym)
         ax.set_ylabel("adverse (bps; + = favorable to the resting order)")
@@ -343,7 +355,7 @@ def fig_latency(t):
         base = _curve(t, sym, lats[0]).set_index("horizon_ns")["value"] if lats else None
         for k, pop in enumerate(lats):
             c = _curve(t, sym, pop)
-            _band(ax, c, SEQ_BLUE[k % 4], f"{pop.split('_')[-1]} (N={_n_any(t, sym, pop):,})")
+            _band(ax, c, SEQ_BLUE[k % 4], f"{pop.split('_')[-1]} (N={n_fills(t, sym, pop):,})")
             if k:
                 d = c.set_index("horizon_ns")["value"] - base
                 dax.plot(d.index, d.values, color=SEQ_BLUE[k % 4], marker="o", markersize=3,
@@ -391,22 +403,76 @@ def fig_robustness(t):
     return fig, cap
 
 
+def fig_spread_at_fill(t):
+    syms = _symbols(t)
+    sa, su = t["spread_at_fill"], t["spread_at_fill_summary"].set_index(["symbol", "population"])
+    fig, axes = _grid(len(syms), 6.5, 4.2, sharey=True)
+    labels = [lab for _, _, lab in study.SPREAD_BUCKETS]
+    x = np.arange(len(labels))
+    for ax, sym in zip(axes, syms):
+        for k, pop in enumerate(study.MAIN):
+            g = sa[(sa["symbol"] == sym) & (sa["population"] == pop)].set_index("spread_ticks").reindex(labels)
+            r = su.loc[(sym, pop)]
+            ax.bar(x + (k - 1) * 0.27, g["share"], width=0.25, color=POP_COLOR[pop], edgecolor=SURFACE,
+                   label=f"{POP_LABEL[pop]} (N={n_fills(t, sym, pop):,}; median {r['median_spread_ticks']:g} tick{'' if r['median_spread_ticks'] == 1 else 's'}; "
+                         f"inside best {r['inside_per_fill']:.0%})")
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels)
+        ax.set_xlabel("quoted spread in the pre-fill book (ticks)")
+        ax.set_ylabel("share of fills")
+        ax.set_title(sym, pad=40)
+        ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.0), fontsize=7)
+    rows = "; ".join(f"{s} {r['inside_per_fill']:.1%} of fills [{r['inside_per_fill_low']:.1%}, "
+                     f"{r['inside_per_fill_high']:.1%}], {r['inside_volume']:.1%} of volume"
+                     for (s, p), r in su.iterrows() if p == "queue_aware")
+    cap = ("Quoted spread at the fill: ask minus bid in the book mid0 is taken from (D5: before the fill's message; "
+           "before the print for naive fills), in ticks; each fill weighted equally. 'Inside best': our price was "
+           "better than the recorded best on our side, so our simulated order was alone at a level the real book "
+           f"had left. Queue-aware fills inside the best: {rows} (95 % block bootstrap); these are exactly the "
+           "`intercept` and `cross_arrival` fills. Their pre-fill book is wide because the real queue at our price "
+           "is gone, so mid0 sits beyond our price and spread captured is negative (figures 1-2).")
+    return fig, cap
+
+
 def fig_shadow(t):
     sh, l2 = t["shadow"], t["l2_estimators"]
     syms = sorted(sh["symbol"].unique()) if len(sh) else []
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+    fig, axes = plt.subplots(1, 2, figsize=(14, 4.8), gridspec_kw={"width_ratios": [2.2, 1]})
     ax = axes[0]
-    rows = sh[sh["with_fills"] > 0] if len(sh) else sh
-    labels = [f"{r.symbol}\n{r.bucket}" for r in rows.itertuples()]
-    x = np.arange(len(rows))
-    ax.bar(x - 0.2, rows["fill_time_agreement"], width=0.38, color="#257de0", label="fill time", edgecolor=SURFACE)
-    ax.bar(x + 0.2, rows["fill_qty_agreement"], width=0.38, color="#00b894", label="fill qty", edgecolor=SURFACE)
+    order = {"filled": 0, "partial": 1, "canceled": 2, "resting": 3}
+    rows = sh.sort_values(["symbol", "bucket"], key=lambda c: c.map(order) if c.name == "bucket" else c) \
+        if len(sh) else sh
+    has_ctrl = "control_n" in rows
+    lows = []
+    for i, r in enumerate(rows.itertuples()):
+        filled = r.with_fills > 0
+        if filled:
+            vals = [("fill time (same µs)", r.fill_time_agreement, "#257de0"),
+                    ("fill qty", r.fill_qty_agreement, "#00b894")]
+            ctrl = getattr(r, "control_fill_time_agreement", None) if has_ctrl else None
+            note = f"N={r.n:,}\n{r.fill_time_disagreements:,} time / {r.fill_qty_disagreements:,} qty\ndisagree"
+        else:
+            vals = [("predicted no fill", r.predicted_no_fill, "#6a4ce2")]
+            ctrl = getattr(r, "control_predicted_no_fill", None) if has_ctrl else None
+            note = f"N={r.n:,}\n{r.false_fills_on_unfilled:,} false\nfills"
+        if has_ctrl:
+            vals.append(("negative control (wrong tracker)", ctrl, "#9c9c9c"))
+        w = 0.8 / len(vals)
+        for k, (lab, v, col) in enumerate(vals):
+            if v is None or not np.isfinite(v):
+                continue
+            lows.append(v)
+            ax.bar(i - 0.4 + w * (k + 0.5), v, width=w * 0.92, color=col, edgecolor=SURFACE,
+                   hatch="//" if col == "#9c9c9c" else None, label=lab if lab not in ax.get_legend_handles_labels()[1] else None)
+        ax.text(i, 1.003, note, ha="center", va="bottom", fontsize=6.5, color=INK)
+    ax.set_xticks(range(len(rows)))
+    ax.set_xticklabels([f"{r.symbol}\n{r.bucket}" for r in rows.itertuples()], fontsize=7)
     ax.axhline(0.99, color="#ec4647", linewidth=1, linestyle="--", label="gate 99 %")
-    ax.set_xticks(x)
-    ax.set_xticklabels(labels, fontsize=7)
-    ax.set_ylim(min(0.9, float(np.nanmin(rows["fill_time_agreement"])) - 0.02) if len(rows) else 0.9, 1.005)
-    ax.set_title("Shadow orders: queue-aware model vs the real order's fills", pad=26)
-    ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=3, fontsize=7)
+    lo = min(lows) if lows else 0.9
+    ax.set_ylim(max(0.0, lo - 0.03), 1.06)
+    ax.set_ylabel("share of orders")
+    ax.set_title("Blind shadow orders: model vs the real order (bars), wrong tracker (hatched)", pad=8)
+    ax.legend(loc="lower center", bbox_to_anchor=(0.5, -0.24), ncol=5, fontsize=7)
     ax = axes[1]
     rules = list(dict.fromkeys(l2["rule"])) if len(l2) else []
     for k, rule in enumerate(rules):
@@ -421,9 +487,15 @@ def fig_shadow(t):
     ax.set_title("L2-only queue estimators")
     ax.legend(fontsize=7)
     n = int(sh["n"].sum()) if len(sh) else 0
-    cap = (f"Shadow validation over {n:,} real orders that joined the best level: agreement of the queue-aware "
-           "model's first fill time and filled quantity with the real order's, per order outcome; and the fill-"
-           "probability error of L2-only estimators under each cancel-position assumption.")
+    cap = (f"Shadow validation over {n:,} real orders that joined the best level as new orders, tracked BLIND (D40): "
+           "the tracker never sees the order's own events and infers fills from raw trade prints and the queue ahead "
+           "only; the truth is the order's own reductions labeled by the trade matcher. Per symbol and outcome bucket "
+           "(N above each group, with the exact number of disagreements): for orders with a real fill, the share "
+           "whose predicted first fill is in the same exchange microsecond (trade prints are stamped to the µs) and "
+           "whose filled quantity matches; for cancelled and still-resting orders, the share with no predicted fill "
+           "before the order left. Hatched: the same test with a deliberately wrong tracker (cancels behind the order "
+           "move it forward); it must fall. Right: fill-probability error of L2-only estimators under each "
+           "cancel-position assumption (each fill weighted equally).")
     return fig, cap
 
 
@@ -435,16 +507,15 @@ FIGURES = [("01_headline_curves", fig_headline, (QA, NV, MK)), ("02_pnl_split", 
            ("08_sim_vs_real", fig_sim_vs_real, (QA, "maker_joined_best", MK)),
            ("09_fills_vs_cancels", fig_fills_vs_cancels, (MK, "cancels")),
            ("10_latency", fig_latency, tuple(f"queue_aware_{x // MS}ms" for x in LATENCY_SWEEP_NS)),
-           ("11_robustness", fig_robustness, (QA, "stop", MK)), ("12_shadow", fig_shadow, ())]
+           ("11_robustness", fig_robustness, (QA, "stop", MK)), ("12_shadow", fig_shadow, ()),
+           ("13_spread_at_fill", fig_spread_at_fill, (QA, NV, MK))]
 
 
 def n_line(t, pops) -> str:
-    """'N (fills): BTC/USD queue-aware 12,345, ...' from the curve table (adverse, volume-weighted, max over h)."""
-    c = t["curves"]
-    c = c[(c["variant"] == "adverse") & (c["weighting"] == "volume") & c["population"].isin(pops)]
-    n = c.groupby(["symbol", "population"])["n"].max()
-    return "N (fills with a markout at the shortest horizon): " + "; ".join(
-        f"{s} {POP_LABEL.get(p, p.replace('_', ' '))} {int(v):,}" for (s, p), v in n.items()) + "."
+    """'N (fills with a markout at the shortest horizon): BTC/USD queue-aware 12,345, ...' (n_fills, as legends)."""
+    return f"{N_DEF}: " + "; ".join(
+        f"{s} {POP_LABEL.get(p, p.replace('_', ' '))} {n_fills(t, s, p):,}"
+        for s in _symbols(t) for p in pops if n_fills(t, s, p)) + "."
 
 
 def draw_all(t: dict, out_dir) -> dict[str, str]:

@@ -281,7 +281,22 @@ conservatively that still needs a team call.
 - **Cancels at the touch** (figure 9): cancel-labeled deletes while the order's price was the best on
   its side. Each is marked like a fill at its price at the cancel time.
 - **Break-even horizon:** the first horizon on the D15 grid whose volume-weighted mean net is below
-  zero, with no interpolation. The grid is reported as is.
+  zero, with no interpolation. The grid is reported as is. When mean spread captured minus the fee is
+  ≤ 0, net is already negative at the fill and the population has **no break-even** ("no break-even
+  (net < 0 at fill)"), not a break-even at the first horizon. *Addendum (2026-12-05).*
+- **Figure 1 (addendum, 2026-12-05):**
+  - Real maker fills are weighted **per fill**. A few large fills dominate their volume-weighted curve,
+    which figure 11 still shows. Simulated orders have a fixed size, so they stay volume-weighted. The
+    headline table keeps volume weighting for every population.
+  - Each population's net = 0 line is drawn at `fee − mean spread captured`, in the curve's weighting,
+    using the PnL split's value. It is not drawn at minus the quoted half-spread: queue-aware fills
+    capture less than the quoted half-spread, and usually a negative amount, because `mid0` sits beyond
+    our price.
+  - **N** in every legend and caption is the number of fills with a markout at the shortest horizon.
+- **Quoted spread at fill (figure 13):** ask − bid, in ticks, of the book `mid0` is taken from. "Inside
+  best" means our price was better than the recorded best on our side (`spread_captured_ticks <
+  half_spread_ticks`, exact in half ticks). For queue-aware fills this is exactly the `intercept` and
+  `cross_arrival` fills.
 - **Concentration:** the cost of a fill is `max(0, -adverse(1 s)) × qty`. The Lorenz curve sorts fills
   worst first.
 - **Conditional terciles** are computed within each symbol. A trade-size tercile uses the print size
@@ -290,3 +305,41 @@ conservatively that still needs a team call.
   drift adjustment subtracts their mean per symbol, side and horizon.
 - **Bootstrap:** one resampling plan per symbol over the union of all populations' fill times, so
   every comparison between populations resamples the same blocks (D14).
+
+### D40: The shadow validation is blind, with a negative control
+*2026-12-05.* **Problem with M6 as built:** the shadow validation fed the tracker the real order's own events, and
+the predictions used the same matcher labels as the truth. Once nothing was ahead, the order's own fill-labeled
+reduction was itself the predicted fill. The 100% first-fill agreement held by construction. It tested the queue
+bookkeeping (`qty_ahead`), not fill prediction.
+
+**Now:**
+- **The tracker is blind.** It never sees the tracked order's own events, and predictions do not use the matcher.
+  The order's own events only end the observation window.
+- **Fills come from raw trade prints on our maker side.** Each L3 item takes the prints stamped in its own
+  microsecond:
+  - at our price, the visible reduction of the queue ahead absorbs them first;
+  - once nothing is ahead, the rest reach the order;
+  - a print through our price fills what is left.
+
+  Prints are consumed only as far as they are absorbed. Prints stamped one microsecond later go to the item when no
+  item of that microsecond claims them; this is the matcher's measured window. Prints stamped in the add's
+  microsecond are never counted.
+- **Agreement means the same exchange microsecond.** Trade prints carry microseconds and L3 items carry
+  nanoseconds, so a blind tracker cannot tell apart two items in one microsecond. Agreement on the exact item is
+  also reported.
+- **Truth is unchanged:** the order's own reductions with the matcher's labels (D29). Every real and predicted fill
+  is also checked against the raw trade feed with an independent parser. A fill lines up when:
+  - the prints are on the order's maker side, at its price;
+  - they are stamped in the fill's microsecond or the next;
+  - they total at least the fill's quantity.
+- **Excluded from scoring:** orders with an own reduction the matcher could not label (trade feed unhealthy).
+- **Negative control:** the stage also runs a tracker that lets cancels behind the order move it forward.
+- **Gate:**
+  - at least 99% same-microsecond agreement;
+  - zero `qty_ahead` divergences;
+  - the control must fail the same test.
+- **Audit:** `scripts/shadow_audit.py` (`make shadow-audit`) compares the original and blind modes, each with and
+  without the wrong tracker.
+- **First blind rule (superseded):** it consumed prints that nothing absorbed, and it took next-microsecond prints
+  in the current item. That gave 49.5% exact-item agreement, with 3,961 missed fills and 6,187 predictions early by
+  ≤ 1 µs. The diagnosis is in PROGRESS.
