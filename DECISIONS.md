@@ -343,3 +343,28 @@ bookkeeping (`qty_ahead`), not fill prediction.
 - **First blind rule (superseded):** it consumed prints that nothing absorbed, and it took next-microsecond prints
   in the current item. That gave 49.5% exact-item agreement, with 3,961 missed fills and 6,187 predictions early by
   ≤ 1 µs. The diagnosis is in PROGRESS.
+
+### D41: First toxicity model (Phase 3, Tasks 11–13)
+- **Decided:**
+  - **Population:** headline queue-aware simulated fills (queue_aware, `cross_fills`, 100 ms latency), one row
+    per fill slice, with a defined 1 s markout. Real maker fills are not used to train: they carry cancel skill
+    (M10).
+  - **Label:** `toxic_1s` (D13: adverse(1 s) < −half-spread). `net_bps_1s` is kept for the screening table.
+  - **Feature time:** fill time − cancel latency (`LATENCY_NS`, 100 ms). Every feature reads only data stamped
+    strictly before it. `tests/test_toxicity.py::test_features_ignore_everything_after_the_feature_time`
+    rewrites the book and tape after that time and asserts no feature moves.
+  - **Features** (`toxicflow/features.py`): spread, touch and 5-level depth imbalance, 1 s order flow
+    imbalance, 1 s mid return, 5 s trade flow and count, lag-1 taker-sign autocorrelation over 20 trades, touch
+    cancels per trade, 60 s realized volatility, queue ahead at arrival as a share of the touch, our touch size,
+    time resting, side, symbol. Directional features are signed against the resting order.
+  - **Excluded on purpose:** the M10 conditional splits that are known only at or after the fill (aggressive
+    trade size, cleared level, fill mechanism, spread at the fill). They describe toxicity; they cannot
+    predict it in time to cancel.
+  - **Evaluation:** 6 equal-time blocks, expanding window, 120 s embargo (≥ the 60 s feature window plus the
+    1 s label). Baseline: logistic regression on spread, volatility and symbol. Model:
+    `HistGradientBoostingClassifier` (fixed hyperparameters, no tuning, fixed seed). Pooled out-of-sample AUC
+    difference with the D14 block bootstrap; permutation importance per fold.
+  - **Screening table:** drops the fills predicted most toxic (thresholds from the training fold) and compares
+    net(1 s) of the rest. It is a first look, not the closing experiment: that needs the simulator to cancel.
+- **Why:** gets Phase 3 running on the data we have. With 12 h (one regime, five test folds) the numbers are a
+  first read; the code is meant to be rerun unchanged on more data.

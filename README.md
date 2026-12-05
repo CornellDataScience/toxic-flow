@@ -255,6 +255,25 @@ Three fill populations are compared:
   our price.
 - **real maker fills**: every fill-labeled reduction in the event log.
 
+## The toxicity model (`make toxicity`)
+
+Phase 3, first version (DECISIONS D41). Needs scikit-learn: `pip install -e ".[ml]"`.
+
+```
+make toxicity            # or: python scripts/toxicity.py [--force] [--no-depth] [--folds 6]
+```
+
+Runs the markouts stage first if needed, then writes `data/derived/toxicity/`: `features.parquet`,
+`predictions.parquet`, `results.json` and `report.md`.
+
+- **What it predicts:** whether a headline queue-aware fill is toxic at 1 s (D13), using only data from before
+  fill time − 100 ms (the cancel latency).
+- **Features:** `toxicflow/features.py` (spread, touch and depth imbalance, order flow imbalance, recent trade
+  flow and sign autocorrelation, touch cancels per trade, realized volatility, queue ahead, time resting).
+- **Evaluation:** walk-forward with an embargo; gradient boosting vs a spread + volatility baseline; AUC with
+  block-bootstrap CIs; permutation importance; a screening table of net PnL after dropping predicted-toxic fills.
+- `--no-depth` skips the 5-level depth feature, which walks each symbol's book once (the slowest step).
+
 ## Troubleshooting
 
 - `CERTIFICATE_VERIFY_FAILED`: the code already uses `certifi`'s CA bundle. If
